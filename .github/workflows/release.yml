@@ -31,9 +31,15 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # git describe needs the tags for --version
+
+      - name: Cache Alpine apk packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/apk-cache
+          key: apk-alpine-3.20-${{ matrix.arch }}-v1
 
       - name: Install pytest
         run: |
@@ -42,9 +48,14 @@ jobs:
 
       - name: Build static binary (Alpine / musl)
         run: |
+          mkdir -p "$RUNNER_TEMP/apk-cache"
           VERSION="$(git describe --tags --always)"
-          docker run --rm -v "$PWD:/src" -w /src -e VERSION="$VERSION" alpine:3.20 sh -euxc '
-            apk add --no-cache build-base linux-headers ncurses-dev ncurses-static pkgconf file
+          docker run --rm -v "$PWD:/src" -v "$RUNNER_TEMP/apk-cache:/etc/apk/cache" \
+            -w /src -e VERSION="$VERSION" alpine:3.20 sh -euxc '
+            apk update
+            apk add --cache-dir /etc/apk/cache \
+              build-base linux-headers ncurses-dev ncurses-static pkgconf file
+            chmod -R a+rX /etc/apk/cache
             make clean
             make VERSION="$VERSION" LDFLAGS="-static" \
                  CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror" \
@@ -59,7 +70,7 @@ jobs:
         run: |
           FUE_BIN="./fue-linux-${{ matrix.arch }}" pytest -v
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fue-linux-${{ matrix.arch }}
           path: fue-linux-${{ matrix.arch }}
@@ -71,7 +82,7 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

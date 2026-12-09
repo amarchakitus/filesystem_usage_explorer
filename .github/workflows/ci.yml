@@ -3,7 +3,17 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE.txt"
+      - ".gitignore"
+      - ".gitattributes"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE.txt"
+      - ".gitignore"
+      - ".gitattributes"
   workflow_dispatch:
 
 concurrency:
@@ -14,8 +24,61 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      shell: ${{ steps.filter.outputs.shell }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        name: Determine which jobs need to run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "shell=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE="$PR_BASE"
+          if [ -z "$BASE" ]; then
+            BASE="$PUSH_BEFORE"
+          fi
+
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "shell=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "$BASE" "$HEAD_SHA")"
+          printf 'Changed files:\n%s\n' "$CHANGED"
+
+          code=false
+          shell=false
+          if printf '%s\n' "$CHANGED" | grep -qE '^(src/|tests/|Makefile$|\.github/workflows/ci\.yml$)'; then
+            code=true
+          fi
+          if printf '%s\n' "$CHANGED" | grep -qE '^(install\.sh$|\.github/workflows/ci\.yml$)'; then
+            shell=true
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "shell=$shell" >> "$GITHUB_OUTPUT"
+
   build-and-test:
     name: Build & test (${{ matrix.compiler }}, TUI=${{ matrix.with_tui }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -23,15 +86,15 @@ jobs:
         with_tui: ["yes", "no"]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Install build and test dependencies
+      - name: Install test and ncurses dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ${{ matrix.compiler }} make pkg-config python3-pytest \
+            python3-pytest \
             ${{ matrix.with_tui == 'yes' && 'libncurses-dev' || '' }}
 
       - name: Build (-Wall -Wextra -Werror)
@@ -58,6 +121,8 @@ jobs:
 
   sanitizers:
     name: Sanitizers (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -70,15 +135,14 @@ jobs:
             env_opts: "TSAN_OPTIONS=halt_on_error=1"
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Install build and test dependencies
+      - name: Install test and ncurses dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc make pkg-config libncurses-dev python3-pytest
+          sudo apt-get install -y --no-install-recommends libncurses-dev python3-pytest
 
       - name: Build with ${{ matrix.name }}
         run: |
@@ -91,11 +155,19 @@ jobs:
 
   static-binary:
     name: Static binary (musl x86_64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Cache Alpine apk packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/apk-cache
+          key: apk-alpine-3.20-x86_64-v1
 
       - name: Install pytest
         run: |
@@ -104,9 +176,14 @@ jobs:
 
       - name: Build static binary (Alpine / musl)
         run: |
+          mkdir -p "$RUNNER_TEMP/apk-cache"
           VERSION="$(git describe --tags --always)"
-          docker run --rm -v "$PWD:/src" -w /src -e VERSION="$VERSION" alpine:3.20 sh -euxc '
-            apk add --no-cache build-base linux-headers ncurses-dev ncurses-static pkgconf file
+          docker run --rm -v "$PWD:/src" -v "$RUNNER_TEMP/apk-cache:/etc/apk/cache" \
+            -w /src -e VERSION="$VERSION" alpine:3.20 sh -euxc '
+            apk update
+            apk add --cache-dir /etc/apk/cache \
+              build-base linux-headers ncurses-dev ncurses-static pkgconf file
+            chmod -R a+rX /etc/apk/cache
             make clean
             make VERSION="$VERSION" LDFLAGS="-static" \
                  CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror" \
@@ -120,9 +197,11 @@ jobs:
 
   lint:
     name: Shell script lint
+    needs: changes
+    if: needs.changes.outputs.shell == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check install.sh syntax and ShellCheck
         run: |
