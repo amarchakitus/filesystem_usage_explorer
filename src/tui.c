@@ -302,7 +302,7 @@ static void node_rel_path(const struct dir_tree *t, size_t node, char *buf, size
     size_t pos = sizeof(tmp) - 1;
     tmp[pos] = '\0';
     for (size_t i = node; i != 0; i = t->nodes[i].parent) {
-        const char *name = t->nodes[i].name;
+        const char *name = dir_node_name(t, i);
         size_t len = strlen(name);
         if (len > pos) {
             break;
@@ -321,7 +321,7 @@ static void node_rel_path(const struct dir_tree *t, size_t node, char *buf, size
 
 /* A path relative to the root (returns pointer inside `path`). */
 static const char *top_rel_path(const struct tui *ui, const char *path) {
-    const char *root = ui->t->nodes[0].name;
+    const char *root = dir_node_name(ui->t, 0);
     size_t n = strlen(root);
     if (strncmp(path, root, n) == 0) {
         path += n;
@@ -429,7 +429,7 @@ static size_t find_dir_node(const struct tui *ui, const char *rel) {
             size_t found = SIZE_MAX;
             for (size_t c = 0; c < ui->ix.nchildren[node]; c++) {
                 size_t child = ui->ix.order[ui->ix.first[node] + c];
-                const char *name = ui->t->nodes[child].name;
+                const char *name = dir_node_name(ui->t, child);
                 if (strlen(name) == len && strncmp(name, p, len) == 0) {
                     found = child;
                     break;
@@ -475,7 +475,8 @@ static void open_node(struct tui *ui, size_t node, size_t select) {
     for (size_t c = 0; c < ix->nchildren[node]; c++) {
         size_t child = ix->order[ix->first[node] + c];
         const struct dir_node *d = &ui->t->nodes[child];
-        rows[n++] = (struct entry){d->name, child, ENTRY_DIR, d->s.total_size, d->s.total_blocks};
+        rows[n++] = (struct entry){dir_node_name(ui->t, child), child, ENTRY_DIR, d->s.total_size,
+                                   d->s.total_blocks};
     }
     for (size_t f = 0; f < nfiles; f++) {
         rows[n++] = fl->items[f];
@@ -1229,7 +1230,7 @@ static void execute_marked_deletions(struct tui *ui) {
         return;
     }
 
-    const char *root_path = ui->t->nodes[0].name;
+    const char *root_path = dir_node_name(ui->t, 0);
     size_t deleted_marks = 0;
     uint64_t total_removed_entries = 0;
     uint64_t total_failed_entries = 0;
