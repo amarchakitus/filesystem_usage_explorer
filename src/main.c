@@ -1826,8 +1826,8 @@ int main(int argc, char *argv[]) {
     bool dirty_cache = false;
     if (tui_mode && tree.count > 0) {
 #ifndef FUE_NO_TUI
-        if (!run_tui(&tree, &top, flags_statx, g_count_only, allow_delete, &tui_modified,
-                     &dirty_cache)) {
+        if (!run_tui(&tree, &top, flags_statx, nthreads, g_count_only, allow_delete,
+                     &tui_modified, &dirty_cache)) {
             fprintf(stderr, "Error: Could not start the terminal interface.\n");
             dir_tree_free(&tree);
             top_files_free(&top);

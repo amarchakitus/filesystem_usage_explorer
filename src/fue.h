@@ -87,15 +87,24 @@ struct delete_result {
     int first_errno;
 };
 
+/* Optional progress callback invoked strictly on the calling thread while
+ * delete_under_root_parallel() is running. */
+typedef void (*delete_progress_fn)(uint64_t removed_entries, uint64_t failed_entries,
+                                   void *user_data);
+
 bool delete_under_root(const char *root_path, const char *rel_path, struct delete_result *out);
+bool delete_under_root_parallel(const char *root_path, const char *rel_path, int nthreads,
+                                delete_progress_fn progress_cb, void *progress_ctx,
+                                struct delete_result *out);
 
 /* Browse a scanned tree interactively (tui.c).  flags_statx is used when
- * listing the files of a directory.  Deletion is disabled unless allow_delete
- * is true.  If the user deletes entries, *modified is set to true (and tree
- * totals are updated); if any deletion failed partially, *dirty_cache is set
- * to true so the on-disk cache is invalidated. */
-bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, bool count_only,
-             bool allow_delete, bool *modified, bool *dirty_cache);
+ * listing the files of a directory; nthreads controls parallel deletion.
+ * Deletion is disabled unless allow_delete is true.  If the user deletes
+ * entries, *modified is set to true (and tree totals are updated); if any
+ * deletion failed partially, *dirty_cache is set to true so the on-disk cache
+ * is invalidated. */
+bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, int nthreads,
+             bool count_only, bool allow_delete, bool *modified, bool *dirty_cache);
 
 /* Self-update from GitHub Releases (update.c). */
 int run_update(int argc, char *argv[]);
