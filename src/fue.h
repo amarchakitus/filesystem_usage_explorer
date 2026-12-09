@@ -27,6 +27,7 @@ struct dir_node {
     size_t parent;  /* index of the parent node (unused for the root, node 0) */
     int depth;
     struct stats s; /* this directory's own entries, or its whole subtree once rolled up */
+    bool deleted;   /* true after removal in the interactive browser */
 };
 
 struct dir_tree {
@@ -70,6 +71,21 @@ struct top_files {
 void top_files_sort(struct top_files *t);
 void top_files_free(struct top_files *t);
 
-bool run_tui(const struct dir_tree *t, const struct top_files *top, int flags_statx, bool count_only);
+/* Result of a safe deletion under the scan root (delete.c). */
+struct delete_result {
+    uint64_t removed_entries;
+    uint64_t failed_entries;
+    int first_errno;
+};
+
+bool delete_under_root(const char *root_path, const char *rel_path, struct delete_result *out);
+
+/* Browse a scanned tree interactively (tui.c).  flags_statx is used when
+ * listing the files of a directory.  Deletion is disabled unless allow_delete
+ * is true.  If the user deletes entries, *modified is set to true (and tree
+ * totals are updated); if any deletion failed partially, *dirty_cache is set
+ * to true so the on-disk cache is invalidated. */
+bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, bool count_only,
+             bool allow_delete, bool *modified, bool *dirty_cache);
 
 #endif

@@ -266,7 +266,13 @@ static size_t dir_tree_add(struct dir_tree *t, const char *name, size_t parent, 
     if (!copy) {
         return SIZE_MAX;
     }
-    t->nodes[t->count] = (struct dir_node){copy, parent, depth, *s};
+    t->nodes[t->count] = (struct dir_node){
+        .name = copy,
+        .parent = parent,
+        .depth = depth,
+        .s = *s,
+        .deleted = false,
+    };
     return t->count++;
 }
 
@@ -775,12 +781,17 @@ bool dir_index_build(const struct dir_tree *t, struct dir_index *ix) {
         return false;
     }
 
+    size_t m = 0;
     for (size_t i = 1; i < n; i++) {
-        ix->order[i - 1] = i;
+        if (!t->nodes[i].deleted) {
+            ix->order[m++] = i;
+        }
     }
     sort_nodes = t->nodes;
-    qsort(ix->order, n - 1, sizeof(*ix->order), cmp_nodes);
-    for (size_t k = 0; k + 1 < n; k++) {
+    if (m > 1) {
+        qsort(ix->order, m, sizeof(*ix->order), cmp_nodes);
+    }
+    for (size_t k = 0; k < m; k++) {
         size_t parent = t->nodes[ix->order[k]].parent;
         if (ix->nchildren[parent]++ == 0) {
             ix->first[parent] = k;
@@ -897,6 +908,7 @@ int main(int argc, char *argv[]) {
     int nthreads = DEFAULT_THREADS;
     int max_depth = 0;
     bool tui_mode = false;
+    bool allow_delete = false;
     int top_n = -1;   /* -1 = not given */
     const char *input_path = NULL;
 
@@ -932,6 +944,8 @@ int main(int argc, char *argv[]) {
             i++;
         } else if (strcmp(argv[i], "--tui") == 0) {
             tui_mode = true;
+        } else if (strcmp(argv[i], "--allow-delete") == 0) {
+            allow_delete = true;
         } else if (strcmp(argv[i], "--version") == 0) {
             printf("fue %s\n", FUE_VERSION);
             return 0;
@@ -948,9 +962,10 @@ int main(int argc, char *argv[]) {
             printf("  --count-only     Count entries only, from the directory listings: no\n");
             printf("                   per-file metadata request, so far faster on Lustre, but no sizes\n");
             printf("  --top N          Also list the N largest files (by allocated size)\n");
-            printf("  --tui            Browse the results interactively (read-only; keeps the\n");
-            printf("                   %d largest files for its L view unless --top says otherwise)\n",
+            printf("  --tui            Browse the results interactively (read-only unless\n");
+            printf("                   --allow-delete is given; keeps the %d largest files)\n",
                    DEFAULT_TUI_TOP);
+            printf("  --allow-delete   Enable mark-and-confirm deletion inside --tui\n");
             printf("  --version        Show version information\n");
             printf("  -h, --help       Show this message\n");
             return 0;
@@ -972,6 +987,10 @@ int main(int argc, char *argv[]) {
     }
     if (g_count_only && top_n > 0) {
         fprintf(stderr, "Error: --top needs file sizes, which --count-only does not measure.\n");
+        return 1;
+    }
+    if (allow_delete && !tui_mode) {
+        fprintf(stderr, "Error: --allow-delete can only be used with --tui.\n");
         return 1;
     }
 
@@ -1101,13 +1120,19 @@ int main(int argc, char *argv[]) {
     }
 
     /* Output Final Results */
+    bool tui_modified = false;
+    bool dirty_cache = false;
     if (tui_mode && tree.count > 0) {
 #ifndef FUE_NO_TUI
-        if (!run_tui(&tree, &top, flags_statx, g_count_only)) {
+        if (!run_tui(&tree, &top, flags_statx, g_count_only, allow_delete, &tui_modified,
+                     &dirty_cache)) {
             fprintf(stderr, "Error: Could not start the terminal interface.\n");
             dir_tree_free(&tree);
             top_files_free(&top);
             return 1;
+        }
+        if (tui_modified) {
+            s = tree.nodes[0].s;
         }
 #endif
     } else {
@@ -1124,8 +1149,16 @@ int main(int argc, char *argv[]) {
     dir_tree_free(&tree);
     top_files_free(&top);
 
-    /* Write Cache results (a --count-only run has no sizes to cache) */
+    /* Write Cache results (a --count-only run has no sizes to cache; a partial
+     * TUI deletion invalidates any existing cache so the next run rescans). */
+    if (dirty_cache) {
+        unlink(cache_filepath);
+        return 0;
+    }
     if (g_count_only) {
+        if (tui_modified) {
+            unlink(cache_filepath);
+        }
         return 0;
     }
     struct cache_data cache;

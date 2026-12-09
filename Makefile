@@ -52,7 +52,7 @@ HEADERS     = $(srcdir)/fue.h
 PROGRAM     = $(PACKAGE)
 
 ifeq ($(WITH_TUI),yes)
-SRCS       += $(srcdir)/tui.c
+SRCS       += $(srcdir)/tui.c $(srcdir)/delete.c
 TUI_LIBS    = $(NCURSES_LIBS)
 else
 TUI_DEFS    = -DFUE_NO_TUI
