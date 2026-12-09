@@ -53,7 +53,23 @@ results so repeated queries on the same path return instantly.
 Every [release](https://github.com/amarchakitus/filesystem_usage_explorer/releases)
 has prebuilt, fully static binaries for x86_64 and aarch64 Linux. They need
 nothing from the host (no particular glibc, no ncurses), so they run on old and
-new distributions alike, including HPC nodes where you cannot install packages:
+new distributions alike, including HPC nodes where you cannot install packages.
+
+The quickest way is the install script, which picks the binary for your
+machine, checks it against the release's `SHA256SUMS` and installs it into
+`~/.local/bin` (no root needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh
+```
+
+Options go after `sh -s --`, for example a specific release or another directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh -s -- -v v0.1.0 -d ~/bin
+```
+
+(`wget -qO- <url> | sh` works too.) Or download a binary by hand:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -70,7 +86,7 @@ To make a release, push a version tag; the `release` workflow builds, tests
 and publishes the binaries:
 
 ```sh
-git tag v1.1.0 && git push origin v1.1.0
+git tag -a v0.2.0 -m "fue v0.2.0" && git push origin v0.2.0
 ```
 
 ## Building
