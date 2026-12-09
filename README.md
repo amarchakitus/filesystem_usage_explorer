@@ -28,9 +28,10 @@ results so repeated queries on the same path return instantly.
 - **Iterative traversal** — directories are walked with an explicit heap stack,
   so arbitrarily deep trees won't overflow the call stack. Symlinks are not
   followed; `.` and `..` are skipped.
-- **Result caching** — results are cached per canonical path in `$TMPDIR`
-  (default `/tmp`) and timestamped. A cache hit reports how old the cached
-  result is.
+- **Result caching** — results (including directory trees for `--depth`/`--tui`
+  and largest-files lists for `--top`) are cached per canonical path in
+  `$TMPDIR` (default `/tmp`) and timestamped. A cache hit reports how old the
+  cached result is.
 - **Human-readable or CSV output** — readable report by default, or
   machine-parsable CSV with `--csv`.
 - **Per-directory breakdown** — `--depth N` reports usage for every directory
@@ -51,7 +52,7 @@ results so repeated queries on the same path return instantly.
   per file, so it is several times faster and far lighter on the MDT — the
   tool for inode quotas. Sizes are not measured (CSV keeps its columns with
   the size fields empty); the TUI then sorts and draws bars by item count.
-- **Live progress** — optional progress counter updated every 100 entries.
+- **Live progress** — optional time-throttled progress counter on stderr.
 
 ## Download
 
@@ -213,7 +214,9 @@ subtree, and the first row is the grand total:
 `Files` counts regular files; `Dirs` includes the directory itself. With
 `--csv` the breakdown is one row per directory, in the same order:
 `depth,path,total_size_bytes,total_blocks,reg_files,directories,symlinks,other,perm_denied_errors`.
-The cache stores only totals, so `--depth` always performs a fresh scan.
+If a cached scan already covers at least depth `N` (for example from a prior
+`--depth` or `--tui` run), `--depth N` is served from the cache unless
+`--no-cache` is given.
 
 ### Largest files
 
@@ -232,8 +235,9 @@ Largest 3 files (by allocated size):
 With `--csv` the list follows as its own block: `file_path,total_size_bytes,total_blocks`.
 It comes from the same single traversal (each thread keeps a small heap of its
 largest files), so it costs no extra metadata requests. Files of equal size are
-ordered by path, so the list is the same every run. A `--top` run always scans
-afresh, since the cache holds only totals.
+ordered by path, so the list is the same every run. If a cached scan already
+kept at least `N` largest files, `--top N` is served from the cache unless
+`--no-cache` is given.
 
 ### Count-only mode
 
@@ -325,10 +329,11 @@ count and the share and bars are by item count too:
 ```
 
 To keep memory small on very large trees, the scan stores totals for every
-directory but not individual files; a directory's files are listed the first
-time you open it. The one exception is the list behind `L`: the 1000 largest
-files by default (`--top N` changes that; not with `--count-only`). `--tui` cannot be combined with `--csv`, and like `--depth`
-it always performs a fresh scan.
+directory in a compact string arena (not individual files); a directory's files
+are listed the first time you open it. The one exception is the list behind `L`:
+the 1000 largest files by default (`--top N` changes that; not with
+`--count-only`). `--tui` cannot be combined with `--csv`, and reuses a cached
+full-tree scan when available (pass `--no-cache` to force a fresh scan).
 
 ## Caching
 
@@ -344,11 +349,15 @@ permissions and opened with `O_NOFOLLOW` to avoid symlink attacks. The full
 canonical path is stored in the cache and re-compared on read, so hash
 collisions are harmless — a mismatch is simply treated as a cache miss.
 
-- A successful run always writes the cache.
-- A subsequent run reads it and returns immediately, reporting the cache age.
+- A successful run writes the cache (storing totals, plus the directory tree
+  when `--depth`/`--tui` is used and the largest-files list when `--top`/`--tui`
+  is used).
+- A subsequent run hits the cache whenever the cached depth and largest-files
+  count cover the current request, returning immediately and reporting the cache
+  age.
 - `--no-cache` skips reading the cache but still refreshes it.
-- `--depth`, `--top` and `--tui` always scan afresh (the cache holds only
-  totals), and refresh it afterwards.
+- Deletions made inside `--tui --allow-delete` update the cached tree on exit
+  (or invalidate the cache if any deletion failed partially).
 - `--count-only` neither reads nor writes the cache, since it has no sizes.
 
 Caches do not expire automatically; delete the `fue_cache_*.bin` files (or use
