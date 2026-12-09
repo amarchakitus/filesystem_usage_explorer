@@ -335,7 +335,7 @@ without ncurses, build with `make WITH_TUI=no` to leave the browser out.
 
 ```sh
 make            # build ./fue
-make check      # build and run a smoke test against the current directory
+make check      # build and run the test suite (requires python3)
 ```
 
 Build flags can be overridden on the command line, for example:

@@ -12,7 +12,8 @@ INSTALL         = install
 INSTALL_PROGRAM = $(INSTALL)
 INSTALL_DATA    = $(INSTALL) -m 644
 MKDIR_P     = mkdir -p
-RM          = rm -f
+PYTHON          = python3
+RM              = rm -f
 
 # Build flags.  Users may override these on the command line, e.g.
 #   make CFLAGS='-O3 -march=native'
@@ -102,10 +103,12 @@ mostlyclean: clean
 .PHONY: maintainer-clean
 maintainer-clean: distclean
 
-# Run a quick smoke test against the current directory.
-.PHONY: check
+# Run the behavioral test suite against the built executable.
+.PHONY: check test
 check: all
-	./$(PROGRAM) --no-cache .
+	FUE_BIN=./$(PROGRAM) PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s tests -v
+
+test: check
 
 # Convenience target.
 .PHONY: help
@@ -115,7 +118,7 @@ help:
 	@echo '  install        Install to $$(DESTDIR)$$(bindir)'
 	@echo '  install-strip  Install, stripping symbols'
 	@echo '  uninstall      Remove the installed program'
-	@echo '  check          Build and run a smoke test'
+	@echo '  check          Build and run the test suite (alias: test)'
 	@echo '  clean          Remove build artifacts'
 	@echo '  distclean      Alias for clean'
 	@echo

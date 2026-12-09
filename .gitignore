@@ -1,2 +1,5 @@
 fue
 *.o
+__pycache__/
+*.pyc
+
