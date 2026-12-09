@@ -51,9 +51,8 @@ results so repeated queries on the same path return instantly.
 ## Download
 
 Every [release](https://github.com/amarchakitus/filesystem_usage_explorer/releases)
-has prebuilt, fully static binaries for x86_64 and aarch64 Linux. They need
-nothing from the host (no particular glibc, no ncurses), so they run on old and
-new distributions alike, including HPC nodes where you cannot install packages.
+has prebuilt, fully static binaries for x86_64 and aarch64 Linux. They run on old and
+new distributions alike, including HPC systems where you cannot install packages.
 
 The quickest way is the install script, which picks the binary for your
 machine, checks it against the release's `SHA256SUMS` and installs it into
@@ -62,14 +61,11 @@ machine, checks it against the release's `SHA256SUMS` and installs it into
 ```sh
 curl -fsSL https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh
 ```
-
-Options go after `sh -s --`, for example a specific release or another directory:
-
+or
 ```sh
-curl -fsSL https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh -s -- -v v0.1.0 -d ~/bin
+`wget -qO- https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh
 ```
-
-(`wget -qO- <url> | sh` works too.) Or download a binary by hand:
+Or download a binary by hand:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -81,40 +77,6 @@ fue --version
 
 Each release also has a `SHA256SUMS` file to check the download against
 (`sha256sum -c --ignore-missing SHA256SUMS` in the download directory).
-
-To make a release, push a version tag; the `release` workflow builds, tests
-and publishes the binaries:
-
-```sh
-git tag -a v0.2.0 -m "fue v0.2.0" && git push origin v0.2.0
-```
-
-## Building
-
-The build uses standard GNU Makefile conventions and depends on a C11
-compiler, a Linux kernel/glibc with `statx()` support (Linux 4.11+,
-glibc 2.28+) and, for `--tui`, the ncursesw library and headers. On systems
-without ncurses, build with `make WITH_TUI=no` to leave the browser out.
-
-```sh
-make            # build ./fue
-make check      # build and run a smoke test against the current directory
-```
-
-Build flags can be overridden on the command line, for example:
-
-```sh
-make CC=clang CFLAGS='-O3 -march=native'
-```
-
-### Installation
-
-Installs to `/usr/local` by default, honoring `prefix` and `DESTDIR`:
-
-```sh
-make install prefix=$HOME/.local        # user-local install
-make install-strip prefix=$HOME/.local  # install with symbols stripped
-```
 
 ## Usage
 
@@ -363,6 +325,33 @@ Caches do not expire automatically; delete the `fue_cache_*.bin` files (or use
 - `--count-only` trusts the type the directory listing reports; on a file
   system that reports none (`DT_UNKNOWN`) it falls back to `statx()` for those
   entries, so it is never wrong, only slower there.
+
+## Building
+
+The build uses standard GNU Makefile conventions and depends on a C11
+compiler, a Linux kernel/glibc with `statx()` support (Linux 4.11+,
+glibc 2.28+) and, for `--tui`, the ncursesw library and headers. On systems
+without ncurses, build with `make WITH_TUI=no` to leave the browser out.
+
+```sh
+make            # build ./fue
+make check      # build and run a smoke test against the current directory
+```
+
+Build flags can be overridden on the command line, for example:
+
+```sh
+make CC=clang CFLAGS='-O3 -march=native'
+```
+
+### Installation
+
+Installs to `/usr/local` by default, honoring `prefix` and `DESTDIR`:
+
+```sh
+make install prefix=$HOME/.local        # user-local install
+make install-strip prefix=$HOME/.local  # install with symbols stripped
+```
 
 ## References
 

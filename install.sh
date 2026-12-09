@@ -9,7 +9,7 @@
 #   -h          show this help
 #
 # The binaries are fully static (musl), so they need nothing from the host and
-# run on any x86_64 or aarch64 Linux, old glibc or new -- including HPC nodes
+# run on any x86_64 or aarch64 Linux, old glibc or new -- including HPC systems
 # where nothing can be installed system-wide. No root needed.
 set -eu
 
