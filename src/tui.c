@@ -84,6 +84,7 @@ struct tui {
     struct dir_index ix;
     struct file_list **files; /* per node, NULL until the directory is first opened */
     int flags_statx;
+    int nthreads;
 
     size_t cur;               /* node being listed */
     struct entry *rows;
@@ -1220,6 +1221,68 @@ static void prune_top_files(struct tui *ui, const char *rel, bool is_dir) {
     ui->topf->count = out;
 }
 
+struct delete_progress_ui {
+    size_t idx;              /* 1-based index of the current marked target */
+    size_t nmarks;           /* total number of marked targets */
+    const char *rel_path;    /* relative path of the current marked target */
+    uint64_t base_removed;   /* entries already removed in previous marked targets */
+    uint64_t base_failed;    /* entries already failed in previous marked targets */
+    uint64_t expected_items; /* total scanned items across all marked targets */
+};
+
+static void draw_delete_progress(uint64_t cur_removed, uint64_t cur_failed, void *user_data) {
+    const struct delete_progress_ui *p = user_data;
+    uint64_t removed = p->base_removed + cur_removed;
+    uint64_t failed = p->base_failed + cur_failed;
+
+    char rem_buf[32];
+    format_commas(removed, rem_buf, sizeof(rem_buf));
+
+    char prefix[192];
+    if (failed > 0) {
+        char fail_buf[32];
+        format_commas(failed, fail_buf, sizeof(fail_buf));
+        if (p->expected_items > 0 && removed <= p->expected_items) {
+            char exp_buf[32];
+            format_commas(p->expected_items, exp_buf, sizeof(exp_buf));
+            snprintf(prefix, sizeof(prefix), " Deleting (%zu/%zu) [%s / %s removed, %s failed]: ",
+                     p->idx, p->nmarks, rem_buf, exp_buf, fail_buf);
+        } else {
+            snprintf(prefix, sizeof(prefix), " Deleting (%zu/%zu) [%s removed, %s failed]: ",
+                     p->idx, p->nmarks, rem_buf, fail_buf);
+        }
+    } else if (p->expected_items > 0 && removed <= p->expected_items) {
+        char exp_buf[32];
+        format_commas(p->expected_items, exp_buf, sizeof(exp_buf));
+        snprintf(prefix, sizeof(prefix), " Deleting (%zu/%zu) [%s / %s removed]: ",
+                 p->idx, p->nmarks, rem_buf, exp_buf);
+    } else {
+        snprintf(prefix, sizeof(prefix), " Deleting (%zu/%zu) [%s removed]: ",
+                 p->idx, p->nmarks, rem_buf);
+    }
+
+    int max_w = COLS > 1 ? COLS - 1 : 0;
+    int plen = (int)strlen(prefix);
+    move(LINES - 1, 0);
+    if (plen >= max_w) {
+        addnstr(prefix, max_w);
+    } else {
+        addstr(prefix);
+        int avail = max_w - plen;
+        size_t rlen = strlen(p->rel_path);
+        if ((int)rlen <= avail) {
+            addstr(p->rel_path);
+        } else if (avail > 3) {
+            addstr("...");
+            addstr(p->rel_path + rlen - (size_t)(avail - 3));
+        } else if (avail > 0) {
+            addnstr(p->rel_path, avail);
+        }
+    }
+    clrtoeol();
+    refresh();
+}
+
 /* Delete every currently marked entry after explicit user confirmation. */
 static void execute_marked_deletions(struct tui *ui) {
     if (!ui->allow_delete || ui->view != VIEW_MARKED || ui->nmarks == 0) {
@@ -1229,6 +1292,9 @@ static void execute_marked_deletions(struct tui *ui) {
         snprintf(ui->notice, sizeof(ui->notice), " Deletion cancelled — nothing was removed.");
         return;
     }
+
+    uint64_t expected_items = 0;
+    marks_totals(ui, NULL, NULL, &expected_items);
 
     const char *root_path = dir_node_name(ui->t, 0);
     size_t deleted_marks = 0;
@@ -1242,12 +1308,19 @@ static void execute_marked_deletions(struct tui *ui) {
     for (size_t i = 0; i < ui->nmarks; i++) {
         struct mark_entry m = ui->marks[i];
 
-        mvprintw(LINES - 1, 0, " Deleting (%zu/%zu): %s", i + 1, ui->nmarks, m.rel_path);
-        clrtoeol();
-        refresh();
+        struct delete_progress_ui prog = {
+            .idx = i + 1,
+            .nmarks = ui->nmarks,
+            .rel_path = m.rel_path,
+            .base_removed = total_removed_entries,
+            .base_failed = total_failed_entries,
+            .expected_items = expected_items,
+        };
+        draw_delete_progress(0, 0, &prog);
 
         struct delete_result res;
-        bool ok = delete_under_root(root_path, m.rel_path, &res);
+        bool ok = delete_under_root_parallel(root_path, m.rel_path, ui->nthreads,
+                                             draw_delete_progress, &prog, &res);
         total_removed_entries += res.removed_entries;
         total_failed_entries += res.failed_entries;
         if (first_errno == 0 && res.first_errno != 0) {
@@ -1450,14 +1523,15 @@ static void show_help(bool allow_delete) {
     }
 }
 
-bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, bool count_only,
-             bool allow_delete, bool *modified, bool *dirty_cache) {
+bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, int nthreads,
+             bool count_only, bool allow_delete, bool *modified, bool *dirty_cache) {
     if (modified) *modified = false;
     if (dirty_cache) *dirty_cache = false;
 
     struct tui ui = {
         .t = t,
         .flags_statx = flags_statx,
+        .nthreads = nthreads > 0 ? nthreads : 1,
         .topf = top,
         .count_only = count_only,
         .allow_delete = allow_delete,
