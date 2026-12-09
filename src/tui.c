@@ -6,8 +6,12 @@
  * exception is the scan's list of the largest files in the whole tree (fue
  * --top, 1000 by default here), shown with L.  There
  * is deliberately no way to delete, modify or run anything from here. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#ifndef NCURSES_WIDECHAR
 #define NCURSES_WIDECHAR 1
+#endif
 
 #include <curses.h>
 #include <dirent.h>
