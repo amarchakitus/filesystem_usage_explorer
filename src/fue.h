@@ -88,4 +88,7 @@ bool delete_under_root(const char *root_path, const char *rel_path, struct delet
 bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, bool count_only,
              bool allow_delete, bool *modified, bool *dirty_cache);
 
+/* Self-update from GitHub Releases (update.c). */
+int run_update(int argc, char *argv[]);
+
 #endif

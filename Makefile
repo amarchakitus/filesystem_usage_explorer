@@ -47,7 +47,7 @@ man1dir     = $(mandir)/man1
 
 # Project layout
 srcdir      = src
-SRCS        = $(srcdir)/main.c
+SRCS        = $(srcdir)/main.c $(srcdir)/update.c
 HEADERS     = $(srcdir)/fue.h
 PROGRAM     = $(PACKAGE)
 
