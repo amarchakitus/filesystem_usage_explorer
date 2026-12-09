@@ -1,0 +1,130 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & test (${{ matrix.compiler }}, TUI=${{ matrix.with_tui }})
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        with_tui: ["yes", "no"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ${{ matrix.compiler }} make pkg-config python3-pytest \
+            ${{ matrix.with_tui == 'yes' && 'libncurses-dev' || '' }}
+
+      - name: Build (-Wall -Wextra -Werror)
+        run: |
+          make CC=${{ matrix.compiler }} WITH_TUI=${{ matrix.with_tui }} \
+            CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror"
+
+      - name: Run test suite
+        run: |
+          make check CC=${{ matrix.compiler }} WITH_TUI=${{ matrix.with_tui }}
+
+      - name: Verify install / uninstall targets
+        if: matrix.compiler == 'gcc' && matrix.with_tui == 'yes'
+        run: |
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          make install DESTDIR="$STAGE" prefix=/usr/local
+          test -x "$STAGE/usr/local/bin/fue"
+          "$STAGE/usr/local/bin/fue" --version
+          make install-strip DESTDIR="$STAGE" prefix=/usr/local
+          test -x "$STAGE/usr/local/bin/fue"
+          make uninstall DESTDIR="$STAGE" prefix=/usr/local
+          test ! -e "$STAGE/usr/local/bin/fue"
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan
+            flags: -fsanitize=address,undefined -fno-omit-frame-pointer
+            env_opts: "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+          - name: tsan
+            flags: -fsanitize=thread -fno-omit-frame-pointer
+            env_opts: "TSAN_OPTIONS=halt_on_error=1"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config libncurses-dev python3-pytest
+
+      - name: Build with ${{ matrix.name }}
+        run: |
+          make CFLAGS="-O1 -g -std=c11 -Wall -Wextra -Werror ${{ matrix.flags }}" \
+               LDFLAGS="${{ matrix.flags }}"
+
+      - name: Run test suite under ${{ matrix.name }}
+        run: |
+          env ${{ matrix.env_opts }} FUE_BIN=./fue pytest -v
+
+  static-binary:
+    name: Static binary (musl x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pytest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pytest
+
+      - name: Build static binary (Alpine / musl)
+        run: |
+          VERSION="$(git describe --tags --always)"
+          docker run --rm -v "$PWD:/src" -w /src -e VERSION="$VERSION" alpine:3.20 sh -euxc '
+            apk add --no-cache build-base linux-headers ncurses-dev ncurses-static pkgconf file
+            make clean
+            make VERSION="$VERSION" LDFLAGS="-static" \
+                 CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror" \
+                 NCURSES_LIBS="$(pkg-config --static --libs ncursesw)"
+            strip fue
+            file fue | tee /dev/stderr | grep -q "statically linked"
+          '
+
+      - name: Test static binary on glibc host
+        run: FUE_BIN=./fue pytest -v
+
+  lint:
+    name: Shell script lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check install.sh syntax and ShellCheck
+        run: |
+          sh -n install.sh
+          shellcheck install.sh

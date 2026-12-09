@@ -1,5 +1,9 @@
 # fue — Filesystem Usage Explorer
 
+[![CI](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/ci.yml)
+[![Release](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/release.yml/badge.svg)](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
+
 A fast, Lustre-friendly disk usage analyzer for Linux, written in C.
 
 `fue` reports the apparent size, allocated blocks, and file-type breakdown of a
@@ -335,7 +339,13 @@ without ncurses, build with `make WITH_TUI=no` to leave the browser out.
 
 ```sh
 make            # build ./fue
-make check      # build and run the test suite (requires python3)
+make check      # build and run the pytest test suite (alias: make test)
+```
+
+Or with [`pixi`](https://pixi.sh/) / [`cvenv`](https://github.com/amarchakitus/cvenv) using the included [pixi.toml](pixi.toml):
+
+```sh
+pixi run test   # builds ./fue with the env's C toolchain + ncurses and runs pytest
 ```
 
 Build flags can be overridden on the command line, for example:
