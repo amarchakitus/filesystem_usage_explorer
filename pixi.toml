@@ -1,0 +1,19 @@
+[workspace]
+authors = ["amarchakitus <marchakitus@uchicago.edu>"]
+channels = ['conda-forge']
+name = "filesystem_usage_explorer"
+platforms = ['linux-64']
+version = "0.1.0"
+
+[tasks]
+build = "make"
+clean = "make clean"
+test = "make check"
+
+[dependencies]
+python = "*"
+pytest = "*"
+c-compiler = "*"
+make = "*"
+pkg-config = "*"
+ncurses = "*"
