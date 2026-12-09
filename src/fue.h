@@ -21,20 +21,29 @@ struct stats {
 
 /* One directory in the breakdown tree.  Every directory at most max_depth
  * levels below the root gets a node; anything deeper is counted towards its
- * nearest ancestor that has one.  Without --depth only the root has a node. */
+ * nearest ancestor that has one.  Without --depth only the root has a node.
+ * Basenames live in the contiguous `dir_tree.names` string arena so large
+ * trees avoid one heap allocation per directory. */
 struct dir_node {
-    char *name;     /* heap-owned; the full canonical path for the root, else a basename */
-    size_t parent;  /* index of the parent node (unused for the root, node 0) */
+    size_t name_off; /* byte offset into dir_tree.names */
+    size_t parent;   /* index of the parent node (unused for the root, node 0) */
     int depth;
-    struct stats s; /* this directory's own entries, or its whole subtree once rolled up */
-    bool deleted;   /* true after removal in the interactive browser */
+    struct stats s;  /* this directory's own entries, or its whole subtree once rolled up */
+    bool deleted;    /* true after removal in the interactive browser */
 };
 
 struct dir_tree {
     struct dir_node *nodes;
     size_t count;
     size_t cap;
+    char *names;     /* NUL-terminated string arena storing all node names */
+    size_t names_len;
+    size_t names_cap;
 };
+
+static inline const char *dir_node_name(const struct dir_tree *t, size_t i) {
+    return t->names + t->nodes[i].name_off;
+}
 
 /* The children of every node, largest allocated size first: node i's children
  * are order[first[i]] .. order[first[i] + nchildren[i] - 1]. */
