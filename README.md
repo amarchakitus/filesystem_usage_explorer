@@ -83,10 +83,23 @@ fue --version
 Each release also has a `SHA256SUMS` file to check the download against
 (`sha256sum -c --ignore-missing SHA256SUMS` in the download directory).
 
+### Updating
+
+Once installed, `fue` can update itself in place from GitHub Releases (verifying
+the release's `SHA256SUMS` and atomically replacing the running binary):
+
+```sh
+fue update                 # upgrade to the latest release if newer
+fue update --check         # check for a newer release without installing
+fue update --version 0.2.0 # install a specific release
+fue update --force         # reinstall even if already on the target version
+```
+
 ## Usage
 
 ```
 fue [options] <path>
+fue update [--check] [--version VER] [--force]
 ```
 
 | Option               | Description                                                              |
