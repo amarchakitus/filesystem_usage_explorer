@@ -740,13 +740,21 @@ bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show
 /* qsort() has no context argument, so cmp_nodes() reads the nodes from here. */
 static const struct dir_node *sort_nodes;
 
-/* Order node indices by parent, then by allocated size (largest first), so
- * the children of each node end up contiguous and sorted. */
+/* Order node indices by parent, then by allocated size (largest first) -- or,
+ * with --count-only, which has no sizes, by entry count -- so the children of
+ * each node end up contiguous and sorted. */
 static int cmp_nodes(const void *a, const void *b) {
     const struct dir_node *x = &sort_nodes[*(const size_t *)a];
     const struct dir_node *y = &sort_nodes[*(const size_t *)b];
     if (x->parent != y->parent) {
         return x->parent < y->parent ? -1 : 1;
+    }
+    if (g_count_only) {
+        uint64_t nx = x->s.reg_count + x->s.dir_count + x->s.sym_count + x->s.other_count;
+        uint64_t ny = y->s.reg_count + y->s.dir_count + y->s.sym_count + y->s.other_count;
+        if (nx != ny) {
+            return nx > ny ? -1 : 1;
+        }
     }
     if (x->s.total_blocks != y->s.total_blocks) {
         return x->s.total_blocks > y->s.total_blocks ? -1 : 1;

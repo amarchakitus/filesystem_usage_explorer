@@ -735,6 +735,14 @@ bool run_tui(const struct dir_tree *t, const struct top_files *top, int flags_st
     }
 
     setlocale(LC_CTYPE, "");
+    /* A statically linked ncurses only searches the terminfo directories of
+     * the system it was built on; distributions keep the database in
+     * different places (Debian/Ubuntu put xterm in /lib/terminfo), so name
+     * them all unless the user has chosen. */
+    if (!getenv("TERMINFO") && !getenv("TERMINFO_DIRS")) {
+        setenv("TERMINFO_DIRS", "/etc/terminfo:/lib/terminfo:/usr/share/terminfo:"
+                                "/usr/lib/terminfo:/usr/share/lib/terminfo", 0);
+    }
     SCREEN *screen = newterm(NULL, stdout, stdin);
     if (!screen) {
         dir_index_free(&ui.ix);
