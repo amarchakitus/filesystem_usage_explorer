@@ -85,11 +85,11 @@ def test_tui_info_and_help_popups_open_and_dismiss(fue: FueEnv) -> None:
 
         # Open help popup (`?`) and dismiss it.
         pty.send(b"?")
-        help_box = pty.wait_for("Read-only:")
+        help_box = pty.wait_for("Read-only mode:")
         assert "Help" in help_box
         pty.send(b" ")
         pty.wait_until(
-            lambda s: "Read-only:" not in s and "sample.bin" in s,
+            lambda s: "Read-only mode:" not in s and "sample.bin" in s,
             description="Help popup to dismiss",
         )
 

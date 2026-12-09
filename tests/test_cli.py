@@ -133,3 +133,10 @@ def test_tui_without_interactive_terminal_is_rejected(fue: FueEnv) -> None:
     res = fue.run(["--tui", str(fue.root)])
     assert res.returncode != 0
     assert "interactive terminal" in res.stderr or "without --tui support" in res.stderr
+
+
+def test_allow_delete_without_tui_is_rejected(fue: FueEnv) -> None:
+    res = fue.run(["--allow-delete", str(fue.root)])
+    assert res.returncode != 0
+    assert "--allow-delete" in res.stderr
+    assert "--tui" in res.stderr

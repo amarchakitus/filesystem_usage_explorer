@@ -251,6 +251,15 @@ class TerminalScreen:
             count = p0 or 1
             for col in range(self.c, min(self.cols, self.c + count)):
                 self.grid[self.r][col] = " "
+        elif cmd == "P":
+            count = p0 or 1
+            row = self.grid[self.r]
+            del row[self.c : min(self.cols, self.c + count)]
+            row.extend([" "] * (self.cols - len(row)))
+        elif cmd == "@":
+            count = p0 or 1
+            row = self.grid[self.r]
+            self.grid[self.r] = (row[: self.c] + [" "] * count + row[self.c :])[: self.cols]
         elif cmd == "b":
             for _ in range(p0 or 1):
                 self._put(self._last_char)
