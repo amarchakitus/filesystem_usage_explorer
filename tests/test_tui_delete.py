@@ -513,3 +513,127 @@ def test_permission_denied_during_delete_reports_error_cleanly(
         assert pty.wait_exit() == 0
 
     assert trapped.exists()
+
+
+def test_parallel_flat_directory_batch_delete_removes_all_files(fue: FueEnv) -> None:
+    """Deleting a large flat directory with -j 8 exercises parallel unlink batches."""
+    flat = fue.root / "aaa_flat_many"
+    flat.mkdir()
+    num_files = 600
+    for i in range(num_files):
+        (flat / f"f_{i:04d}.dat").write_bytes(b"x")
+    survivor = write_file(fue.root / "zzz_keep.txt", 128)
+
+    with fue.pty(["--no-cache", "--tui", "--allow-delete", "-j", "8", str(fue.root)]) as pty:
+        pty.wait_for("Enter open")
+        pty.send(b"n")
+        pty.wait_for("[sort: name]")
+        pty.send(b" ")
+        pty.wait_for("[marked: 1")
+
+        pty.send(b"M")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "aaa_flat_many/" in marked
+        pty.send(b"D")
+        pty.wait_for("Type 'yes'")
+        pty.send(b"yes\r")
+        pty.wait_for(f"Deleted 1 marked item(s) ({num_files + 1} entries")
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+    assert not flat.exists()
+    assert survivor.exists()
+
+
+def test_parallel_bushy_tree_delete_never_follows_embedded_symlinks(
+    fue: FueEnv, tmp_path: Path
+) -> None:
+    """Parallel subtree deletion (-j 8) removes nested dirs/links without crossing symlinks."""
+    outside = tmp_path / "outside_safe_target"
+    outside_file = write_file(outside / "precious.dat", 4096)
+
+    bushy = fue.root / "aaa_bushy"
+    expected_entries = 1  # bushy itself
+    for b in range(6):
+        branch = bushy / f"b_{b}"
+        for sub in range(4):
+            leaf = branch / f"s_{sub}" / "deep"
+            leaf.mkdir(parents=True)
+            expected_entries += 2  # s_{sub} + deep
+            for f in range(5):
+                (leaf / f"chunk_{f}.bin").write_bytes(b"data")
+                expected_entries += 1
+        expected_entries += 1  # b_{b}
+        (branch / "escape_link").symlink_to(outside)
+        expected_entries += 1
+
+    survivor = write_file(fue.root / "zzz_keep.txt", 128)
+
+    with fue.pty(
+        ["--no-cache", "--count-only", "--tui", "--allow-delete", "-j", "8", str(fue.root)]
+    ) as pty:
+        pty.wait_for("q quit")
+        pty.send(b"n")
+        pty.wait_for("[sort: name]")
+        pty.send(b" ")
+        pty.wait_for("[marked: 1")
+
+        pty.send(b"M")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "aaa_bushy/" in marked
+        pty.send(b"D")
+        pty.wait_for("Type 'yes'")
+        pty.send(b"yes\r")
+        pty.wait_for(f"Deleted 1 marked item(s) ({expected_entries} entries removed)")
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+    assert not bushy.exists()
+    assert survivor.exists()
+    assert outside.is_dir()
+    assert outside_file.read_bytes() == b"\x00" * 4096 or outside_file.stat().st_size == 4096
+
+
+def test_parallel_partial_permission_error_preserves_ancestors_and_removes_siblings(
+    fue: FueEnv, require_non_root: None
+) -> None:
+    """In a parallel subtree delete, removable siblings are deleted while locked branch fails cleanly."""
+    parent = fue.root / "aaa_mixed"
+    good_a = write_file(parent / "good_a" / "ok1.bin", 4096)
+    good_b = write_file(parent / "good_b" / "nested" / "ok2.bin", 4096)
+    locked_dir = parent / "locked"
+    trapped = write_file(locked_dir / "stuck.bin", 4096)
+    fue.chmod_temporarily(locked_dir, 0o500)
+
+    with fue.pty(["--no-cache", "--tui", "--allow-delete", "-j", "4", str(fue.root)]) as pty:
+        pty.wait_for("Enter open")
+        pty.send(b" ")
+        pty.wait_for("[marked: 1")
+
+        pty.send(b"M")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "aaa_mixed/" in marked
+        pty.send(b"D")
+        pty.wait_for("Type 'yes'")
+        pty.send(b"yes\r")
+
+        err_popup = pty.wait_for("press any key")
+        assert "Delete finished with errors" in err_popup
+        assert "Permission denied" in err_popup
+
+        pty.send(b" ")
+        pty.wait_until(
+            lambda s: "press any key" not in s and "1 failed" in s,
+            description="error popup to dismiss with failure count",
+        )
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+    assert not good_a.exists()
+    assert not good_b.exists()
+    assert not (parent / "good_a").exists()
+    assert not (parent / "good_b").exists()
+    assert trapped.exists()
+    assert parent.is_dir()
