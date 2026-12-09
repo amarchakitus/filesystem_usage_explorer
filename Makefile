@@ -12,12 +12,14 @@ INSTALL         = install
 INSTALL_PROGRAM = $(INSTALL)
 INSTALL_DATA    = $(INSTALL) -m 644
 MKDIR_P     = mkdir -p
-PYTHON          = python3
+PYTEST          = pytest
 RM              = rm -f
 
 # Build flags.  Users may override these on the command line, e.g.
 #   make CFLAGS='-O3 -march=native'
+ifeq ($(origin CC), default)
 CC          = gcc
+endif
 CPPFLAGS    =
 CFLAGS      = -O2 -g -std=c11 -Wall -Wextra
 LDFLAGS     =
@@ -106,7 +108,7 @@ maintainer-clean: distclean
 # Run the behavioral test suite against the built executable.
 .PHONY: check test
 check: all
-	FUE_BIN=./$(PROGRAM) PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s tests -v
+	FUE_BIN=./$(PROGRAM) PYTHONDONTWRITEBYTECODE=1 $(PYTEST)
 
 test: check
 

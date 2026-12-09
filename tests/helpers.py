@@ -12,10 +12,8 @@ import select
 import stat
 import struct
 import subprocess
-import tempfile
 import termios
 import time
-import unittest
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -256,39 +254,6 @@ class TerminalScreen:
         elif cmd == "b":
             for _ in range(p0 or 1):
                 self._put(self._last_char)
-
-
-class FueTestCase(unittest.TestCase):
-    """Base TestCase providing isolated fixture and cache directories."""
-
-    def setUp(self) -> None:
-        self._sandbox = tempfile.TemporaryDirectory(prefix="fue_test_")
-        self.sandbox = Path(self._sandbox.name)
-        self.root = self.sandbox / "tree"
-        self.cache_dir = self.sandbox / "tmp"
-        self.root.mkdir()
-        self.cache_dir.mkdir()
-        self._chmod_restore: list[tuple[Path, int]] = []
-
-    def tearDown(self) -> None:
-        for path, mode in reversed(self._chmod_restore):
-            if path.exists():
-                os.chmod(path, mode)
-        self._sandbox.cleanup()
-
-    def chmod_temporarily(self, path: Path, mode: int, restore: int = 0o700) -> None:
-        """Change permissions on `path` and guarantee restoration before cleanup."""
-        self._chmod_restore.append((path, restore))
-        os.chmod(path, mode)
-
-    def run_fue(
-        self,
-        args: list[str],
-        *,
-        extra_env: dict[str, str] | None = None,
-        timeout: float = 15.0,
-    ) -> subprocess.CompletedProcess[str]:
-        return run_fue(args, tmpdir=self.cache_dir, extra_env=extra_env, timeout=timeout)
 
 
 class PtySession:
