@@ -901,6 +901,10 @@ static bool parse_int_option(const char *arg, long min, long max, int *out) {
 }
 
 int main(int argc, char *argv[]) {
+    if (argc >= 2 && strcmp(argv[1], "update") == 0) {
+        return run_update(argc, argv);
+    }
+
     bool csv_mode = false;
     bool sync_size = false;
     bool no_cache = false;
@@ -951,7 +955,8 @@ int main(int argc, char *argv[]) {
             return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Disk Usage Analyzer (optimized via statx)\n");
-            printf("Usage: %s [options] <path>\n\n", argv[0]);
+            printf("Usage: %s [options] <path>\n", argv[0]);
+            printf("       %s update [--check] [--version VER] [--force]\n\n", argv[0]);
             printf("Options:\n");
             printf("  --csv            Output in parsable CSV format\n");
             printf("  --sync-size      Toggle AT_STATX_DONT_SYNC off for accurate synchronization\n");
