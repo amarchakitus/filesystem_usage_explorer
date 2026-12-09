@@ -53,6 +53,23 @@ void dir_index_free(struct dir_index *ix);
 /* Browse a scanned tree interactively (tui.c).  flags_statx is used when
  * listing the files of a directory.  Returns false if the terminal could not
  * be set up. */
-bool run_tui(const struct dir_tree *t, int flags_statx);
+/* The largest regular files seen by a scan (by allocated size): a min-heap of
+ * at most cap entries while scanning, sorted largest-first by top_files_sort(). */
+struct big_file {
+    char *path;      /* heap-owned, full path */
+    uint64_t size;   /* apparent bytes */
+    uint64_t blocks; /* 512-byte blocks */
+};
+
+struct top_files {
+    struct big_file *items;
+    size_t count;
+    size_t cap;      /* 0 = not tracked */
+};
+
+void top_files_sort(struct top_files *t);
+void top_files_free(struct top_files *t);
+
+bool run_tui(const struct dir_tree *t, const struct top_files *top, int flags_statx, bool count_only);
 
 #endif

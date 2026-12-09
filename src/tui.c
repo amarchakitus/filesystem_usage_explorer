@@ -2,7 +2,9 @@
  *
  * Directory totals come from the scan.  Files are not kept during the scan
  * (on a filesystem with tens of millions of files that would cost gigabytes);
- * instead a directory's files are listed the first time it is opened.  There
+ * instead a directory's files are listed the first time it is opened.  The one
+ * exception is the scan's list of the largest files in the whole tree (fue
+ * --top, 1000 by default here), shown with L.  There
  * is deliberately no way to delete, modify or run anything from here. */
 #define _GNU_SOURCE
 #define NCURSES_WIDECHAR 1
@@ -68,9 +70,21 @@ struct tui {
 
     bool apparent;            /* measure by apparent size instead of allocated */
     enum sort_key sort;
+
+    bool count_only;          /* --count-only: no sizes; measure by item count */
+    const struct top_files *topf; /* largest files of the scan (may be empty) */
+    bool top_view;            /* showing them instead of a directory */
+    size_t back_node;         /* where L was pressed, to return to */
+    const char *back_name;
 };
 
+static uint64_t entry_items(const struct tui *ui, const struct entry *e);
+
 static uint64_t entry_bytes(const struct tui *ui, const struct entry *e) {
+    if (ui->count_only) {
+        /* No sizes: weigh entries by how many inodes they stand for. */
+        return e->type == ENTRY_DIR ? entry_items(ui, e) + 1 : e->type == ENTRY_PARENT ? 0 : 1;
+    }
     return ui->apparent ? e->size : e->blocks * 512;
 }
 
@@ -121,6 +135,25 @@ static struct file_list *load_files(struct tui *ui, size_t node) {
         }
         /* Subdirectories come from the scan, so skip them without a statx(). */
         if (de->d_type == DT_DIR) {
+            continue;
+        }
+        if (ui->count_only && de->d_type != DT_UNKNOWN) {
+            if (fl->count == fl->cap) {
+                size_t new_cap = fl->cap ? fl->cap * 2 : 64;
+                struct entry *items = realloc(fl->items, new_cap * sizeof(*items));
+                if (!items) {
+                    break;
+                }
+                fl->items = items;
+                fl->cap = new_cap;
+            }
+            char *name = strdup(de->d_name);
+            if (!name) {
+                break;
+            }
+            enum entry_type type = de->d_type == DT_REG ? ENTRY_FILE
+                                 : de->d_type == DT_LNK ? ENTRY_LINK : ENTRY_OTHER;
+            fl->items[fl->count++] = (struct entry){name, SIZE_MAX, type, 0, 0};
             continue;
         }
 
@@ -234,6 +267,9 @@ static void open_node(struct tui *ui, size_t node, size_t select) {
     ui->sel = 0;
     ui->top = 0;
     sort_rows(ui);
+    /* sort_rows keeps the selection on the same entry; a fresh listing starts
+     * at the top of the sorted order instead (they differ under name/item sort). */
+    ui->sel = 0;
     for (size_t i = 0; i < n; i++) {
         if (rows[i].type == ENTRY_DIR && rows[i].node == select) {
             ui->sel = i;
@@ -242,8 +278,120 @@ static void open_node(struct tui *ui, size_t node, size_t select) {
     }
 }
 
+/* Select the row named name, if there is one. */
+static void select_name(struct tui *ui, const char *name) {
+    for (size_t i = 0; i < ui->nrows; i++) {
+        if (strcmp(ui->rows[i].name, name) == 0) {
+            ui->sel = i;
+            return;
+        }
+    }
+}
+
+/* Node of the directory rel (a path relative to the root, "" for the root
+ * itself), or SIZE_MAX if the scan has no such directory. */
+static size_t find_dir_node(const struct tui *ui, const char *rel) {
+    size_t node = 0;
+    for (const char *p = rel; *p;) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len > 0) {
+            size_t found = SIZE_MAX;
+            for (size_t c = 0; c < ui->ix.nchildren[node]; c++) {
+                size_t child = ui->ix.order[ui->ix.first[node] + c];
+                const char *name = ui->t->nodes[child].name;
+                if (strlen(name) == len && strncmp(name, p, len) == 0) {
+                    found = child;
+                    break;
+                }
+            }
+            if (found == SIZE_MAX) {
+                return SIZE_MAX;
+            }
+            node = found;
+        }
+        if (!slash) {
+            break;
+        }
+        p = slash + 1;
+    }
+    return node;
+}
+
+/* A largest-files path relative to the root (they all lie under it). */
+static const char *top_rel_path(const struct tui *ui, const char *path) {
+    const char *root = ui->t->nodes[0].name;
+    size_t n = strlen(root);
+    if (strncmp(path, root, n) == 0) {
+        path += n;
+        while (*path == '/') {
+            path++;
+        }
+    }
+    return path;
+}
+
+/* List the scan's largest files, all of them below the root. */
+static void open_top_view(struct tui *ui) {
+    size_t n = ui->topf ? ui->topf->count : 0;
+    struct entry *rows = malloc((n ? n : 1) * sizeof(*rows));
+    if (!rows) {
+        return;
+    }
+    ui->back_node = ui->cur;
+    ui->back_name = ui->nrows > 0 ? ui->rows[ui->sel].name : NULL;
+    for (size_t i = 0; i < n; i++) {
+        const struct big_file *f = &ui->topf->items[i];
+        rows[i] = (struct entry){top_rel_path(ui, f->path), SIZE_MAX, ENTRY_FILE, f->size, f->blocks};
+    }
+    free(ui->rows);
+    ui->rows = rows;
+    ui->nrows = n;
+    ui->cur = 0;
+    ui->sel = 0;
+    ui->top = 0;
+    ui->top_view = true;
+    sort_rows(ui);
+    ui->sel = 0;
+}
+
+/* Back to the directory the largest-files view was opened from. */
+static void close_top_view(struct tui *ui) {
+    ui->top_view = false;
+    open_node(ui, ui->back_node, SIZE_MAX);
+    if (ui->back_name) {
+        select_name(ui, ui->back_name);
+    }
+}
+
+/* Open the directory of the selected largest file, with that file selected. */
+static void jump_to_top_file(struct tui *ui) {
+    const char *rel = ui->rows[ui->sel].name;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", rel);
+    char *slash = strrchr(dir, '/');
+    const char *base = rel;
+    if (slash) {
+        *slash = '\0';
+        base = rel + (slash - dir) + 1;
+    } else {
+        dir[0] = '\0';
+    }
+    size_t node = find_dir_node(ui, dir);
+    if (node == SIZE_MAX) {
+        return; /* not in the scanned tree (should not happen) */
+    }
+    char name[PATH_MAX];
+    snprintf(name, sizeof(name), "%s", base);
+    ui->top_view = false;
+    open_node(ui, node, SIZE_MAX);
+    select_name(ui, name);
+}
+
 static void go_up(struct tui *ui) {
-    if (ui->cur != 0) {
+    if (ui->top_view) {
+        close_top_view(ui);
+    } else if (ui->cur != 0) {
         open_node(ui, ui->t->nodes[ui->cur].parent, ui->cur);
     }
 }
@@ -321,6 +469,9 @@ static void draw(struct tui *ui) {
     attron(A_REVERSE);
     mvhline(0, 0, ' ', COLS);
     mvprintw(0, 1, "fue %s  ", FUE_VERSION);
+    if (ui->top_view) {
+        printw("Largest files under ");
+    }
     draw_text_ex(stdscr, 0, getcurx(stdscr), path, COLS - getcurx(stdscr) - 1, true);
     attroff(A_REVERSE);
 
@@ -331,20 +482,28 @@ static void draw(struct tui *ui) {
                   items_buf, sizeof(items_buf));
     format_commas(cur->s.perm_denied_count, denied_buf, sizeof(denied_buf));
     static const char *sort_names[] = {"size", "name", "items"};
-    snprintf(buf, sizeof(buf), " Allocated %s  Apparent %s  Items %s  Denied %s  [sort: %s]",
-             alloc_buf, size_buf, items_buf, denied_buf, sort_names[ui->sort]);
+    if (ui->count_only) {
+        snprintf(buf, sizeof(buf), " Items %s  Denied %s  [sort: %s]  (--count-only: no sizes)",
+                 items_buf, denied_buf, sort_names[ui->sort]);
+    } else {
+        snprintf(buf, sizeof(buf), " Allocated %s  Apparent %s  Items %s  Denied %s  [sort: %s]%s",
+                 alloc_buf, size_buf, items_buf, denied_buf, sort_names[ui->sort],
+                 ui->top_view ? "  [largest files; share is of the whole tree]" : "");
+    }
     draw_text(stdscr, 1, 0, buf, COLS);
 
     /* Column headings; the size that bars and shares are based on is bold. */
     mvprintw(2, 0, " ");
-    attron(A_UNDERLINE | (ui->apparent ? 0 : A_BOLD));
-    printw("%11s", "Allocated");
-    attroff(A_UNDERLINE | A_BOLD);
-    printw(" ");
-    attron(A_UNDERLINE | (ui->apparent ? A_BOLD : 0));
-    printw("%11s", "Apparent");
-    attroff(A_UNDERLINE | A_BOLD);
-    printw(" ");
+    if (!ui->count_only) {
+        attron(A_UNDERLINE | (ui->apparent ? 0 : A_BOLD));
+        printw("%11s", "Allocated");
+        attroff(A_UNDERLINE | A_BOLD);
+        printw(" ");
+        attron(A_UNDERLINE | (ui->apparent ? A_BOLD : 0));
+        printw("%11s", "Apparent");
+        attroff(A_UNDERLINE | A_BOLD);
+        printw(" ");
+    }
     attron(A_UNDERLINE);
     printw("%6s", "Share");
     attroff(A_UNDERLINE);
@@ -374,10 +533,13 @@ static void draw(struct tui *ui) {
             largest = entry_bytes(ui, &ui->rows[i]);
         }
     }
-    uint64_t total = ui->apparent ? cur->s.total_size : cur->s.total_blocks * 512;
+    uint64_t total = ui->count_only
+        ? cur->s.reg_count + cur->s.dir_count + cur->s.sym_count + cur->s.other_count - 1
+        : ui->apparent ? cur->s.total_size : cur->s.total_blocks * 512;
 
     if (ui->nrows == 0) {
-        mvprintw(list_top, 1, "(empty directory)");
+        mvprintw(list_top, 1, ui->top_view ? "(no largest-files list: the scan kept none; see fue --top)"
+                                           : "(empty directory)");
     }
     for (int r = 0; r < view && ui->top + (size_t)r < ui->nrows; r++) {
         size_t i = ui->top + (size_t)r;
@@ -385,7 +547,11 @@ static void draw(struct tui *ui) {
         int y = list_top + r;
 
         if (e->type == ENTRY_PARENT) {
-            mvprintw(y, 1, "%11s %11s %6s %-*s %9s  ", "", "", "", BAR_WIDTH + 2, "", "");
+            if (ui->count_only) {
+                mvprintw(y, 1, "%6s %-*s %9s  ", "", BAR_WIDTH + 2, "", "");
+            } else {
+                mvprintw(y, 1, "%11s %11s %6s %-*s %9s  ", "", "", "", BAR_WIDTH + 2, "", "");
+            }
         } else {
             uint64_t bytes = entry_bytes(ui, e);
             char share[16], bar[BAR_WIDTH + 1];
@@ -402,8 +568,12 @@ static void draw(struct tui *ui) {
                 items_buf[0] = '\0';
             }
             char flag = entry_denied(ui, e) > 0 ? '!' : e->type == ENTRY_LINK ? '@' : ' ';
-            mvprintw(y, 1, "%11s %11s %6s [%s] %9s %c", alloc_buf, size_buf, share, bar,
-                     items_buf, flag);
+            if (ui->count_only) {
+                mvprintw(y, 1, "%6s [%s] %9s %c", share, bar, items_buf, flag);
+            } else {
+                mvprintw(y, 1, "%11s %11s %6s [%s] %9s %c", alloc_buf, size_buf, share, bar,
+                         items_buf, flag);
+            }
         }
 
         int name_x = getcurx(stdscr);
@@ -420,14 +590,19 @@ static void draw(struct tui *ui) {
     }
 
     /* Status line: problems reading this directory, otherwise the key hints. */
-    const struct file_list *fl = ui->files[ui->cur];
-    if (fl && fl->error) {
+    const struct file_list *fl = ui->top_view ? NULL : ui->files[ui->cur];
+    if (ui->top_view) {
+        snprintf(buf, sizeof(buf), " Enter go to file's directory  Left/L back  a toggle size  "
+                                   "s/n sort  i info  ? help  q quit");
+    } else if (fl && fl->error) {
         snprintf(buf, sizeof(buf), " Could not list the files here: %s", strerror(fl->error));
     } else if (fl && fl->unreadable) {
         snprintf(buf, sizeof(buf), " %" PRIu64 " entries here could not be read", fl->unreadable);
     } else {
-        snprintf(buf, sizeof(buf), " Enter open  Left back  a toggle size  s/n/c sort  "
-                                   "i info  ? help  q quit");
+        snprintf(buf, sizeof(buf), ui->count_only
+                 ? " Enter open  Left back  n/c sort  i info  ? help  q quit"
+                 : " Enter open  Left back  a toggle size  s/n/c sort  "
+                   "L largest files  i info  ? help  q quit");
     }
     attron(A_REVERSE);
     mvhline(LINES - 1, 0, ' ', COLS);
@@ -493,9 +668,11 @@ static void show_info(const struct tui *ui, const struct entry *e) {
     format_size(e->size, size_buf, sizeof(size_buf));
     snprintf(l_alloc, sizeof(l_alloc), "Allocated:  %s (%" PRIu64 " bytes)", alloc_buf, e->blocks * 512);
     snprintf(l_size, sizeof(l_size), "Apparent:   %s (%" PRIu64 " bytes)", size_buf, e->size);
-    lines[n++] = l_alloc;
-    lines[n++] = l_size;
-    if (e->size > 0) {
+    if (!ui->count_only) {
+        lines[n++] = l_alloc;
+        lines[n++] = l_size;
+    }
+    if (!ui->count_only && e->size > 0) {
         snprintf(l_ratio, sizeof(l_ratio), "Allocated / apparent: %.2fx",
                  (double)(e->blocks * 512) / (double)e->size);
         lines[n++] = l_ratio;
@@ -533,6 +710,8 @@ static void show_help(void) {
         "a                  Toggle allocated / apparent size",
         "s / n / c          Sort by size / name / item count",
         "i                  Show details of the selected entry",
+        "L                  Largest files in the whole tree (Enter",
+        "                   goes to a file's directory; L/Left back)",
         "q                  Quit",
         "",
         "Read-only: nothing can be deleted or changed from here.",
@@ -546,8 +725,9 @@ static void show_help(void) {
     popup("Help", lines, (int)(sizeof(lines) / sizeof(lines[0])), -1);
 }
 
-bool run_tui(const struct dir_tree *t, int flags_statx) {
-    struct tui ui = {.t = t, .flags_statx = flags_statx};
+bool run_tui(const struct dir_tree *t, const struct top_files *top, int flags_statx, bool count_only) {
+    struct tui ui = {.t = t, .flags_statx = flags_statx, .topf = top, .count_only = count_only,
+                     .sort = count_only ? SORT_ITEMS : SORT_SIZE};
     ui.files = calloc(t->count, sizeof(*ui.files));
     if (!ui.files || !dir_index_build(t, &ui.ix)) {
         free(ui.files);
@@ -609,7 +789,11 @@ bool run_tui(const struct dir_tree *t, int flags_statx) {
             if (ui.nrows == 0) {
                 break;
             }
-            if (ui.rows[ui.sel].type == ENTRY_PARENT) {
+            if (ui.top_view) {
+                if (ch != KEY_RIGHT && ch != 'l') {
+                    jump_to_top_file(&ui);
+                }
+            } else if (ui.rows[ui.sel].type == ENTRY_PARENT) {
                 go_up(&ui);
             } else if (ui.rows[ui.sel].type == ENTRY_DIR) {
                 open_node(&ui, ui.rows[ui.sel].node, SIZE_MAX);
@@ -637,6 +821,13 @@ bool run_tui(const struct dir_tree *t, int flags_statx) {
         case 'i':
             if (ui.nrows > 0 && ui.rows[ui.sel].type != ENTRY_PARENT) {
                 show_info(&ui, &ui.rows[ui.sel]);
+            }
+            break;
+        case 'L':
+            if (ui.top_view) {
+                close_top_view(&ui);
+            } else {
+                open_top_view(&ui);
             }
             break;
         case '?':

@@ -45,6 +45,10 @@
 /* Deepest --depth accepted; no path that fits in PATH_MAX can be deeper. */
 #define MAX_DEPTH (PATH_MAX / 2)
 
+/* --top: largest files kept (each costs a path); the TUI keeps this many. */
+#define MAX_TOP         1000000
+#define DEFAULT_TUI_TOP 1000
+
 /* Cache file format identity. Bump CACHE_VERSION whenever the on-disk layout or
  * the semantics of any cached field change, so older incompatible cache files
  * are rejected instead of silently misread under the new layout. */
@@ -66,6 +70,10 @@ struct cache_data {
     uint64_t other_count;
     uint64_t perm_denied_count;
 };
+
+/* --count-only: entries are classified from readdir's d_type, with no statx()
+ * per entry, so no sizes are known; the printers leave them out. */
+static bool g_count_only = false;
 
 /* 64-bit FNV-1a hash used only to derive a cache filename from the canonical
  * path.  This is a fast non-cryptographic hash; collisions are harmless because
@@ -136,7 +144,12 @@ void format_age(double seconds, char *buf, size_t buf_size) {
 void print_results(const char *canonical_path, uint64_t total_size, uint64_t total_blocks,
                    uint64_t reg_count, uint64_t dir_count, uint64_t sym_count, uint64_t other_count,
                    uint64_t perm_denied, bool csv_mode) {
-    if (csv_mode) {
+    if (csv_mode && g_count_only) {
+        /* Same columns; sizes are not measured, so those fields are empty. */
+        printf("canonical_path,total_size_bytes,total_blocks,reg_files,directories,symlinks,other,perm_denied_errors\n");
+        printf("\"%s\",,,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+               canonical_path, reg_count, dir_count, sym_count, other_count, perm_denied);
+    } else if (csv_mode) {
         printf("canonical_path,total_size_bytes,total_blocks,reg_files,directories,symlinks,other,perm_denied_errors\n");
         printf("\"%s\",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
                canonical_path,
@@ -157,8 +170,14 @@ void print_results(const char *canonical_path, uint64_t total_size, uint64_t tot
         printf("Disk Usage Analysis Report\n");
         printf("--------------------------------------------------\n");
         printf("Canonical Path:           %s\n", canonical_path);
-        printf("Total Apparent Size:      %s (%" PRIu64 " bytes)\n", size_buf, total_size);
-        printf("Total Allocated Blocks:   %" PRIu64 " (allocated size: %s)\n", total_blocks, blocks_buf);
+        if (g_count_only) {
+            printf("Sizes:                    not measured (--count-only)\n");
+            printf("Total Entries:            %" PRIu64 "\n",
+                   reg_count + dir_count + sym_count + other_count);
+        } else {
+            printf("Total Apparent Size:      %s (%" PRIu64 " bytes)\n", size_buf, total_size);
+            printf("Total Allocated Blocks:   %" PRIu64 " (allocated size: %s)\n", total_blocks, blocks_buf);
+        }
         printf("Regular Files Count:      %" PRIu64 "\n", reg_count);
         printf("Directories Count:        %" PRIu64 "\n", dir_count);
         printf("Symbolic Links Count:     %" PRIu64 "\n", sym_count);
@@ -288,6 +307,154 @@ static void dir_tree_free(struct dir_tree *t) {
     free(t->nodes);
 }
 
+/* ---- largest files ----------------------------------------------------------
+ * Each worker keeps its own min-heap of the cap largest regular files it has
+ * seen (by allocated blocks, what quotas count), so the hot path takes no
+ * lock and builds a path only for a file that makes the list. The heaps are
+ * merged once, when the workers finish. */
+/* Order: allocated blocks, then apparent size, then path (the smaller path
+ * counts as larger), so ties are broken the same way whatever the thread
+ * timing and the list is reproducible. */
+static bool big_less(const struct big_file *a, const struct big_file *b) {
+    if (a->blocks != b->blocks) return a->blocks < b->blocks;
+    if (a->size != b->size) return a->size < b->size;
+    return strcmp(a->path, b->path) > 0;
+}
+
+static void heap_sift_down(struct big_file *h, size_t n, size_t i) {
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, m = i;
+        if (l < n && big_less(&h[l], &h[m])) m = l;
+        if (r < n && big_less(&h[r], &h[m])) m = r;
+        if (m == i) return;
+        struct big_file tmp = h[i]; h[i] = h[m]; h[m] = tmp;
+        i = m;
+    }
+}
+
+static void heap_sift_up(struct big_file *h, size_t i) {
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (!big_less(&h[i], &h[p])) return;
+        struct big_file tmp = h[i]; h[i] = h[p]; h[p] = tmp;
+        i = p;
+    }
+}
+
+/* Offer a file; path is built (and owned) only if it is kept. */
+static void top_files_offer(struct top_files *t, const char *dir, const char *name,
+                            uint64_t size, uint64_t blocks) {
+    if (t->cap == 0) {
+        return;
+    }
+    struct big_file cand = {NULL, size, blocks};
+    if (t->count == t->cap) {
+        const struct big_file *min = &t->items[0];
+        if (blocks < min->blocks || (blocks == min->blocks && size < min->size)) {
+            return; /* smaller than the smallest kept: no path needed */
+        }
+    }
+    if (!t->items) {
+        t->items = calloc(t->cap, sizeof(*t->items));
+        if (!t->items) {
+            t->cap = 0;
+            return;
+        }
+    }
+    size_t len = strlen(dir) + 1 + strlen(name) + 1;
+    cand.path = malloc(len);
+    if (!cand.path) {
+        return;
+    }
+    snprintf(cand.path, len, "%s/%s", dir, name);
+    if (t->count == t->cap && !big_less(&t->items[0], &cand)) {
+        free(cand.path); /* a tie with the smallest kept, and it loses on path */
+        return;
+    }
+    if (t->count < t->cap) {
+        t->items[t->count] = cand;
+        heap_sift_up(t->items, t->count++);
+    } else {
+        free(t->items[0].path);
+        t->items[0] = cand;
+        heap_sift_down(t->items, t->count, 0);
+    }
+}
+
+/* Move every entry of src into dst (both heaps); src is left empty. */
+static void top_files_merge(struct top_files *dst, struct top_files *src) {
+    for (size_t i = 0; i < src->count; i++) {
+        struct big_file *f = &src->items[i];
+        if (dst->cap == 0) {
+            free(f->path);
+            continue;
+        }
+        if (!dst->items) {
+            dst->items = calloc(dst->cap, sizeof(*dst->items));
+            if (!dst->items) {
+                dst->cap = 0;
+                free(f->path);
+                continue;
+            }
+        }
+        if (dst->count < dst->cap) {
+            dst->items[dst->count] = *f;
+            heap_sift_up(dst->items, dst->count++);
+        } else if (big_less(&dst->items[0], f)) {
+            free(dst->items[0].path);
+            dst->items[0] = *f;
+            heap_sift_down(dst->items, dst->count, 0);
+        } else {
+            free(f->path);
+        }
+    }
+    free(src->items);
+    src->items = NULL;
+    src->count = 0;
+}
+
+static int cmp_big_desc(const void *a, const void *b) {
+    const struct big_file *x = a, *y = b;
+    if (big_less(x, y)) return 1;
+    if (big_less(y, x)) return -1;
+    return strcmp(x->path, y->path);
+}
+
+void top_files_sort(struct top_files *t) {
+    if (t->count > 1) {
+        qsort(t->items, t->count, sizeof(*t->items), cmp_big_desc);
+    }
+}
+
+void top_files_free(struct top_files *t) {
+    for (size_t i = 0; i < t->count; i++) {
+        free(t->items[i].path);
+    }
+    free(t->items);
+    t->items = NULL;
+    t->count = 0;
+}
+
+static void print_top_files(const struct top_files *t, bool csv_mode) {
+    if (csv_mode) {
+        printf("file_path,total_size_bytes,total_blocks\n");
+        for (size_t i = 0; i < t->count; i++) {
+            printf("\"%s\",%" PRIu64 ",%" PRIu64 "\n", t->items[i].path, t->items[i].size,
+                   t->items[i].blocks);
+        }
+        return;
+    }
+    printf("\nLargest %zu files (by allocated size):\n", t->count);
+    printf("%11s  %11s  %s\n", "Allocated", "Apparent", "Path");
+    printf("%11s  %11s  %s\n", "---------", "--------", "----");
+    for (size_t i = 0; i < t->count; i++) {
+        char alloc_buf[64], size_buf[64];
+        format_size(t->items[i].blocks * 512, alloc_buf, sizeof(alloc_buf));
+        format_size(t->items[i].size, size_buf, sizeof(size_buf));
+        printf("%11s  %11s  %s\n", alloc_buf, size_buf, t->items[i].path);
+    }
+}
+
 /* State shared by all worker threads.  The traversal is finished once the
  * stack is empty and no worker is still scanning a directory (which could
  * otherwise push more work).  stack, tree and active are guarded by lock. */
@@ -301,6 +468,8 @@ struct work_queue {
     int flags_statx;
     bool show_progress;
     int max_depth;
+    struct top_files top;           /* merged largest files (cap 0 = off), guarded by lock */
+    bool count_only;                /* classify by d_type, no statx() per entry */
 };
 
 /* Count subdirectory name of dir (whose own inode is stx) and queue it on
@@ -350,7 +519,7 @@ static void visit_subdir(struct work_queue *q, const struct dir_item *dir, const
 /* Read one directory, counting its entries into s and pushing any
  * subdirectories onto found for a later visit. */
 static void scan_directory(struct work_queue *q, const struct dir_item *dir, struct stats *s,
-                           struct dir_stack *found) {
+                           struct dir_stack *found, struct top_files *top) {
     DIR *dirp = opendir(dir->path);
     if (!dirp) {
         if (errno == EACCES) {
@@ -371,6 +540,35 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, str
     struct dirent *entry;
     while ((entry = readdir(dirp)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        /* --count-only: the type comes with the directory listing, so no
+         * per-entry metadata request is needed (statx() only where the file
+         * system leaves d_type unknown). Sizes stay 0. */
+        if (q->count_only && entry->d_type != DT_UNKNOWN) {
+            if (q->show_progress) {
+                uint64_t n = atomic_fetch_add_explicit(&q->processed, 1, memory_order_relaxed) + 1;
+                if (n % 100 == 0) {
+                    char processed_str[32];
+                    format_commas(n, processed_str, sizeof(processed_str));
+                    fprintf(stderr, "\rProcessed: %s files/directories...", processed_str);
+                    fflush(stderr);
+                }
+            }
+            if (entry->d_type == DT_DIR) {
+                const struct statx no_size = {0};
+                visit_subdir(q, dir, entry->d_name, &no_size, s, found);
+                continue;
+            }
+            s->total_processed++;
+            if (entry->d_type == DT_REG) {
+                s->reg_count++;
+            } else if (entry->d_type == DT_LNK) {
+                s->sym_count++;
+            } else {
+                s->other_count++;
+            }
             continue;
         }
 
@@ -396,18 +594,25 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, str
         }
 
         if (S_ISDIR(stx.stx_mode)) {
+            if (q->count_only) {
+                stx.stx_size = 0;
+                stx.stx_blocks = 0;
+            }
             visit_subdir(q, dir, entry->d_name, &stx, s, found);
             continue;
         }
 
-        s->total_size += stx.stx_size;
-        s->total_blocks += stx.stx_blocks;
+        if (!q->count_only) {
+            s->total_size += stx.stx_size;
+            s->total_blocks += stx.stx_blocks;
+        }
         s->total_processed++;
 
         if (S_ISLNK(stx.stx_mode)) {
             s->sym_count++;
         } else if (S_ISREG(stx.stx_mode)) {
             s->reg_count++;
+            top_files_offer(top, dir->path, entry->d_name, stx.stx_size, stx.stx_blocks);
         } else {
             s->other_count++;
         }
@@ -420,6 +625,7 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, str
 static void *traverse_worker(void *arg) {
     struct work_queue *q = arg;
     struct dir_stack found = {0};
+    struct top_files top = {.cap = q->top.cap};
 
     for (;;) {
         struct dir_item dir;
@@ -436,7 +642,7 @@ static void *traverse_worker(void *arg) {
         pthread_mutex_unlock(&q->lock);
 
         struct stats s = {0};
-        scan_directory(q, &dir, &s, &found);
+        scan_directory(q, &dir, &s, &found, &top);
         free(dir.path);
 
         pthread_mutex_lock(&q->lock);
@@ -459,6 +665,9 @@ static void *traverse_worker(void *arg) {
     }
 
     free(found.items);
+    pthread_mutex_lock(&q->lock);
+    top_files_merge(&q->top, &top);
+    pthread_mutex_unlock(&q->lock);
     return NULL;
 }
 
@@ -469,11 +678,14 @@ static void *traverse_worker(void *arg) {
  * root itself), each carrying the totals of its whole subtree, and s holds the
  * grand total.  The caller must free tree with dir_tree_free(). */
 bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show_progress,
-              int nthreads, int max_depth, struct dir_tree *tree) {
+              int nthreads, int max_depth, struct dir_tree *tree, size_t top_n, struct top_files *top,
+              bool count_only) {
     struct work_queue q = {0};
+    q.count_only = count_only;
     q.flags_statx = flags_statx;
     q.show_progress = show_progress;
     q.max_depth = max_depth;
+    q.top.cap = top_n;
 
     /* The root inode is already in s, so the root node starts empty. */
     const struct stats empty = {0};
@@ -515,6 +727,8 @@ bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show
     stats_add(s, &q.tree.nodes[0].s);
     q.tree.nodes[0].s = *s;
     *tree = q.tree;
+    top_files_sort(&q.top);
+    *top = q.top;
 
     free(q.stack.items); /* Workers only exit once the stack is empty. */
     free(tids);
@@ -586,6 +800,9 @@ void print_breakdown(const struct dir_tree *t, bool csv_mode) {
 
     if (csv_mode) {
         printf("depth,path,total_size_bytes,total_blocks,reg_files,directories,symlinks,other,perm_denied_errors\n");
+    } else if (g_count_only) {
+        printf("%13s  %11s  %10s  %7s  %s\n", "Entries", "Files", "Dirs", "Denied", "Path");
+        printf("%13s  %11s  %10s  %7s  %s\n", "-------", "-----", "----", "------", "----");
     } else {
         printf("%11s  %11s  %11s  %10s  %7s  %s\n",
                "Allocated", "Apparent", "Files", "Dirs", "Denied", "Path");
@@ -606,9 +823,26 @@ void print_breakdown(const struct dir_tree *t, bool csv_mode) {
         if (csv_mode) {
             char path[PATH_MAX];
             dir_tree_path(t, i, path, sizeof(path));
-            printf("%d,\"%s\",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                   d->depth, path, d->s.total_size, d->s.total_blocks, d->s.reg_count,
-                   d->s.dir_count, d->s.sym_count, d->s.other_count, d->s.perm_denied_count);
+            if (g_count_only) {
+                printf("%d,\"%s\",,,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                       d->depth, path, d->s.reg_count, d->s.dir_count, d->s.sym_count,
+                       d->s.other_count, d->s.perm_denied_count);
+            } else {
+                printf("%d,\"%s\",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                       d->depth, path, d->s.total_size, d->s.total_blocks, d->s.reg_count,
+                       d->s.dir_count, d->s.sym_count, d->s.other_count, d->s.perm_denied_count);
+            }
+            continue;
+        }
+        if (g_count_only) {
+            char entries_buf[32], files_buf[32], dirs_buf[32], denied_buf[32];
+            format_commas(d->s.reg_count + d->s.dir_count + d->s.sym_count + d->s.other_count,
+                          entries_buf, sizeof(entries_buf));
+            format_commas(d->s.reg_count, files_buf, sizeof(files_buf));
+            format_commas(d->s.dir_count, dirs_buf, sizeof(dirs_buf));
+            format_commas(d->s.perm_denied_count, denied_buf, sizeof(denied_buf));
+            printf("%13s  %11s  %10s  %7s  %*s%s%s\n", entries_buf, files_buf, dirs_buf, denied_buf,
+                   2 * d->depth, "", d->name, d->depth > 0 ? "/" : "");
             continue;
         }
 
@@ -653,6 +887,7 @@ int main(int argc, char *argv[]) {
     int nthreads = DEFAULT_THREADS;
     int max_depth = 0;
     bool tui_mode = false;
+    int top_n = -1;   /* -1 = not given */
     const char *input_path = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -677,6 +912,14 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             i++;
+        } else if (strcmp(argv[i], "--count-only") == 0) {
+            g_count_only = true;
+        } else if (strcmp(argv[i], "--top") == 0) {
+            if (i + 1 >= argc || !parse_int_option(argv[i + 1], 0, MAX_TOP, &top_n)) {
+                fprintf(stderr, "Error: --top requires a file count from 0 to %d.\n", MAX_TOP);
+                return 1;
+            }
+            i++;
         } else if (strcmp(argv[i], "--tui") == 0) {
             tui_mode = true;
         } else if (strcmp(argv[i], "--version") == 0) {
@@ -692,7 +935,12 @@ int main(int argc, char *argv[]) {
             printf("  --progress       Display a live file counter\n");
             printf("  -j, --threads N  Scan with N parallel threads (default %d)\n", DEFAULT_THREADS);
             printf("  -d, --depth N    Break usage down by directory, N levels deep\n");
-            printf("  --tui            Browse the results interactively (read-only)\n");
+            printf("  --count-only     Count entries only, from the directory listings: no\n");
+            printf("                   per-file metadata request, so far faster on Lustre, but no sizes\n");
+            printf("  --top N          Also list the N largest files (by allocated size)\n");
+            printf("  --tui            Browse the results interactively (read-only; keeps the\n");
+            printf("                   %d largest files for its L view unless --top says otherwise)\n",
+                   DEFAULT_TUI_TOP);
             printf("  --version        Show version information\n");
             printf("  -h, --help       Show this message\n");
             return 0;
@@ -710,6 +958,10 @@ int main(int argc, char *argv[]) {
 
     if (!input_path) {
         fprintf(stderr, "Error: Missing target path parameter.\n");
+        return 1;
+    }
+    if (g_count_only && top_n > 0) {
+        fprintf(stderr, "Error: --top needs file sizes, which --count-only does not measure.\n");
         return 1;
     }
 
@@ -730,6 +982,9 @@ int main(int argc, char *argv[]) {
          * progress during what may be a long scan. */
         max_depth = MAX_DEPTH;
         show_progress = isatty(STDERR_FILENO);
+        if (top_n < 0) {
+            top_n = g_count_only ? 0 : DEFAULT_TUI_TOP;
+        }
 #endif
     }
 
@@ -756,8 +1011,13 @@ int main(int argc, char *argv[]) {
     char cache_filepath[PATH_MAX];
     snprintf(cache_filepath, sizeof(cache_filepath), "%s/fue_cache_%016llx.bin", tmpdir, (unsigned long long)path_hash);
 
-    /* The cache only holds totals, so a --depth breakdown always rescans. */
-    if (!no_cache && max_depth == 0) {
+    if (top_n < 0) {
+        top_n = 0;
+    }
+
+    /* The cache only holds totals, so a --depth breakdown or a --top list
+     * always rescans. */
+    if (!no_cache && max_depth == 0 && top_n == 0 && !g_count_only) {
         /* Open securely using O_NOFOLLOW to mitigate symlink vulnerabilities */
         int fd = open(cache_filepath, O_RDONLY | O_NOFOLLOW);
         if (fd >= 0) {
@@ -790,6 +1050,7 @@ int main(int argc, char *argv[]) {
     /* Traversal Execution */
     struct stats s = {0};
     struct dir_tree tree = {0};
+    struct top_files top = {0};
     struct statx target_stx;
     if (statx(AT_FDCWD, canonical_path, AT_SYMLINK_NOFOLLOW | flags_statx, 
               STATX_TYPE | STATX_SIZE | STATX_BLOCKS, &target_stx) != 0) {
@@ -803,8 +1064,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    s.total_size += target_stx.stx_size;
-    s.total_blocks += target_stx.stx_blocks;
+    if (!g_count_only) {
+        s.total_size += target_stx.stx_size;
+        s.total_blocks += target_stx.stx_blocks;
+    }
     s.total_processed++;
 
     if (S_ISLNK(target_stx.stx_mode)) {
@@ -813,7 +1076,8 @@ int main(int argc, char *argv[]) {
         s.reg_count++;
     } else if (S_ISDIR(target_stx.stx_mode)) {
         s.dir_count++;
-        if (!traverse(canonical_path, &s, flags_statx, show_progress, nthreads, max_depth, &tree)) {
+        if (!traverse(canonical_path, &s, flags_statx, show_progress, nthreads, max_depth, &tree,
+                      (size_t)top_n, &top, g_count_only)) {
             return 1;
         }
     } else {
@@ -829,21 +1093,31 @@ int main(int argc, char *argv[]) {
     /* Output Final Results */
     if (tui_mode && tree.count > 0) {
 #ifndef FUE_NO_TUI
-        if (!run_tui(&tree, flags_statx)) {
+        if (!run_tui(&tree, &top, flags_statx, g_count_only)) {
             fprintf(stderr, "Error: Could not start the terminal interface.\n");
             dir_tree_free(&tree);
+            top_files_free(&top);
             return 1;
         }
 #endif
-    } else if (max_depth > 0 && tree.count > 0) {
-        print_breakdown(&tree, csv_mode);
     } else {
-        print_results(canonical_path, s.total_size, s.total_blocks, s.reg_count, 
-                      s.dir_count, s.sym_count, s.other_count, s.perm_denied_count, csv_mode);
+        if (max_depth > 0 && tree.count > 0) {
+            print_breakdown(&tree, csv_mode);
+        } else {
+            print_results(canonical_path, s.total_size, s.total_blocks, s.reg_count,
+                          s.dir_count, s.sym_count, s.other_count, s.perm_denied_count, csv_mode);
+        }
+        if (top_n > 0) {
+            print_top_files(&top, csv_mode);
+        }
     }
     dir_tree_free(&tree);
+    top_files_free(&top);
 
-    /* Write Cache results */
+    /* Write Cache results (a --count-only run has no sizes to cache) */
+    if (g_count_only) {
+        return 0;
+    }
     struct cache_data cache;
     cache.magic = CACHE_MAGIC;
     cache.version = CACHE_VERSION;

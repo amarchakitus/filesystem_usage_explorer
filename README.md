@@ -34,6 +34,18 @@ results so repeated queries on the same path return instantly.
 - **Interactive browser** — `--tui` scans once, then lets you navigate the tree
   in the terminal, gdu-style. It is strictly read-only: nothing can be deleted
   or changed from it.
+- **Largest files** — `--top N` also lists the `N` largest regular files
+  anywhere in the tree, by allocated size (what quotas count), from the same
+  single traversal: each worker keeps a small heap, so only files that make the
+  list ever have a path built. Ties are broken by path, so the list is the same
+  every run. `--tui` keeps the 1000 largest by default; press `L` there to see
+  them and Enter to jump to a file's directory.
+- **Count-only mode** — `--count-only` counts files, directories and links
+  per directory from the directory listings alone (`d_type`), with no
+  `statx()` per entry. On Lustre that removes one metadata-server round trip
+  per file, so it is several times faster and far lighter on the MDT — the
+  tool for inode quotas. Sizes are not measured (CSV keeps its columns with
+  the size fields empty); the TUI then sorts and draws bars by item count.
 - **Live progress** — optional progress counter updated every 100 entries.
 
 ## Building
@@ -77,6 +89,8 @@ fue [options] <path>
 | `--progress`         | Show a live counter of processed entries (updated every 100), on stderr. |
 | `-j`, `--threads N`  | Scan with `N` parallel threads, 1–256 (default 8). `-j 1` is serial.     |
 | `-d`, `--depth N`    | Break usage down by directory, `N` levels deep (see below).              |
+| `--count-only`       | Count entries only (no sizes, no per-file `statx()`); fast on Lustre.    |
+| `--top N`            | Also list the `N` largest files (by allocated size); 0 turns it off.     |
 | `--tui`              | Browse the results interactively (read-only; see below).                 |
 | `-h`, `--help`       | Show usage and exit.                                                     |
 
