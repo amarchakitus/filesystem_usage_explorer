@@ -314,8 +314,10 @@ inspired by `dua-cli`:
    `yes` + `Enter` (`Esc` or any other input cancels).
 
 All deletions are strictly confined under the scanned root directory and use
-`openat(..., O_NOFOLLOW)` and `unlinkat()`, so symbolic links are unlinked as
-links and never followed.
+`openat(..., O_NOFOLLOW)`, `getdents64()` (`d_type`), and `unlinkat()`, so
+symbolic links are unlinked as links and never followed. Directory trees and
+large flat directories are deleted in parallel across `-j` threads with a live
+removed-entry counter in the status bar.
 
 With `--count-only` the size columns are left out; rows are sorted by item
 count and the share and bars are by item count too:
