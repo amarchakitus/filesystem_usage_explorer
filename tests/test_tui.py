@@ -85,11 +85,12 @@ def test_tui_info_and_help_popups_open_and_dismiss(fue: FueEnv) -> None:
 
         # Open help popup (`?`) and dismiss it.
         pty.send(b"?")
-        help_box = pty.wait_for("Read-only mode:")
+        help_box = pty.wait_for("press any key")
         assert "Help" in help_box
+        assert "Read-only mode:" in help_box
         pty.send(b" ")
         pty.wait_until(
-            lambda s: "Read-only mode:" not in s and "sample.bin" in s,
+            lambda s: "press any key" not in s and "sample.bin" in s,
             description="Help popup to dismiss",
         )
 
@@ -106,8 +107,9 @@ def test_tui_largest_files_view_and_jump_to_directory(fue: FueEnv) -> None:
 
         # Open largest files view (`L`).
         pty.send(b"L")
-        top_screen = pty.wait_for("deep/sub/giant.bin")
+        top_screen = pty.wait_for("Left/L back")
         assert "Largest files under" in top_screen
+        assert "deep/sub/giant.bin" in top_screen
 
         # Press Enter to jump directly into `deep/sub` with `giant.bin` visible.
         pty.send(b"\r")

@@ -79,9 +79,9 @@ def test_unlock_deletion_mode_mid_session_allows_mark_and_delete(fue: FueEnv) ->
         pty.send(b" ")
         pty.wait_for("[marked: 1")
         pty.send(b"M")
-        pty.wait_for("unlocked_delete.bin")
+        pty.wait_for("D/Ctrl-R delete marked")
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
         pty.wait_for("Deleted 1 marked item(s)")
 
@@ -162,10 +162,10 @@ def test_cancelling_confirmation_with_escape_preserves_files(fue: FueEnv) -> Non
         pty.wait_for("[marked: 1")
 
         pty.send(b"M")
-        pty.wait_for("Marked for deletion under")
+        pty.wait_for("D/Ctrl-R delete marked")
 
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
 
         pty.send(b"\x1b")  # Esc
         pty.wait_for("Deletion cancelled")
@@ -186,10 +186,10 @@ def test_wrong_confirmation_input_cancels_safely(fue: FueEnv, bad_input: str) ->
         pty.wait_for("[marked: 1")
 
         pty.send(b"\t")  # Tab opens Marked review view
-        pty.wait_for("Marked for deletion under")
+        pty.wait_for("D/Ctrl-R delete marked")
 
         pty.send(b"\x12")  # Ctrl-R opens confirmation modal
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
 
         pty.send((bad_input + "\r").encode("ascii"))
         pty.wait_for("Deletion cancelled")
@@ -213,7 +213,8 @@ def test_confirmed_single_file_deletion_removes_only_marked_file_and_updates_cac
         pty.wait_for("[marked: 1")
 
         pty.send(b"M")
-        marked_screen = pty.wait_for("Marked for deletion under")
+        marked_screen = pty.wait_for("D/Ctrl-R delete marked")
+        assert "Marked for deletion under" in marked_screen
         assert "delete_me.bin" in marked_screen
         assert "keep_me.bin" not in marked_screen
 
@@ -227,7 +228,8 @@ def test_confirmed_single_file_deletion_removes_only_marked_file_and_updates_cac
 
         # Returning to root shows `keep_me.bin` and no longer shows `delete_me.bin`.
         pty.send(b"M")
-        back = pty.wait_for("keep_me.bin")
+        back = pty.wait_for("Enter open")
+        assert "keep_me.bin" in back
         assert "delete_me.bin" not in back
 
         pty.send(b"q")
@@ -257,15 +259,17 @@ def test_confirmed_directory_deletion_removes_subtree_and_preserves_siblings(fue
         pty.wait_for("[marked: 1")
 
         pty.send(b"M")
-        pty.wait_for("old_run/")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "old_run/" in marked
 
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
         pty.wait_for("Deleted 1 marked item(s)")
 
         pty.send(b"M")
-        back = pty.wait_for("good_run/")
+        back = pty.wait_for("Enter open")
+        assert "good_run/" in back
         assert "old_run/" not in back
 
         pty.send(b"q")
@@ -296,9 +300,9 @@ def test_deleting_symlinks_to_external_directory_never_touches_target(fue: FueEn
         pty.wait_for("[marked: 2")
 
         pty.send(b"M")
-        pty.wait_for("Marked for deletion under")
+        pty.wait_for("D/Ctrl-R delete marked")
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
         pty.wait_for("Deleted 2 marked item(s)")
 
@@ -356,7 +360,8 @@ def test_unmark_and_clear_all_in_marked_view(fue: FueEnv) -> None:
 
         # Open Marked view and unmark `first.bin` (largest, row 0).
         pty.send(b"M")
-        pty.wait_for("first.bin")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "first.bin" in marked
         pty.send(b" ")
         pty.wait_until(
             lambda s: "first.bin" not in s and "second.bin" in s,
@@ -365,17 +370,18 @@ def test_unmark_and_clear_all_in_marked_view(fue: FueEnv) -> None:
 
         # Confirm deletion -> only `second.bin` should be removed.
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
         pty.wait_for("Deleted 1 marked item(s)")
 
         # Go back, mark `first.bin`, open Marked view, and test `C` (clear all).
         pty.send(b"M")
-        pty.wait_for("first.bin")
+        back = pty.wait_for("Enter open")
+        assert "first.bin" in back
         pty.send(b" ")
-        pty.wait_for("[marked: 1")
+        pty.wait_for("M review marked (1)")
         pty.send(b"M")
-        pty.wait_for("Marked for deletion under")
+        pty.wait_for("D/Ctrl-R delete marked")
         pty.send(b"C")
         pty.wait_for("Cleared all marked items")
 
@@ -393,23 +399,25 @@ def test_mark_from_largest_files_view_and_delete(fue: FueEnv) -> None:
     with fue.pty(["--no-cache", "--tui", "--allow-delete", str(fue.root)]) as pty:
         pty.wait_for("Enter open")
         pty.send(b"L")
-        pty.wait_for("deep/giant.bin")
+        top_screen = pty.wait_for("Left/L back")
+        assert "deep/giant.bin" in top_screen
 
         # Mark `deep/giant.bin` directly from the Largest files view.
         pty.send(b" ")
-        pty.wait_for("[marked: 1")
+        pty.wait_for("M marked (1)")
 
         # Open Marked view, confirm delete.
         pty.send(b"M")
-        pty.wait_for("Marked for deletion under")
+        pty.wait_for("D/Ctrl-R delete marked")
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
         pty.wait_for("Deleted 1 marked item(s)")
 
         # Verify `deep/giant.bin` is also pruned from `L` view.
         pty.send(b"L")
-        top_after = pty.wait_for("small.bin")
+        top_after = pty.wait_for("Left/L back")
+        assert "small.bin" in top_after
         assert "deep/giant.bin" not in top_after
 
         pty.send(b"q")
@@ -453,9 +461,10 @@ def test_delete_in_count_only_mode_removes_file_and_invalidates_cache(fue: FueEn
         pty.wait_for("[marked: 1")
 
         pty.send(b"M")
-        pty.wait_for("remove_me.txt")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "remove_me.txt" in marked
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
         pty.wait_for("Deleted 1 marked item(s)")
 
@@ -484,9 +493,10 @@ def test_permission_denied_during_delete_reports_error_cleanly(
         pty.wait_for("[marked: 1")
 
         pty.send(b"M")
-        pty.wait_for("readonly_dir/")
+        marked = pty.wait_for("D/Ctrl-R delete marked")
+        assert "readonly_dir/" in marked
         pty.send(b"D")
-        pty.wait_for("CONFIRM PERMANENT DELETION")
+        pty.wait_for("Type 'yes'")
         pty.send(b"yes\r")
 
         err_popup = pty.wait_for("press any key")
@@ -495,7 +505,10 @@ def test_permission_denied_during_delete_reports_error_cleanly(
 
         # Dismiss error popup and quit cleanly.
         pty.send(b" ")
-        pty.wait_for("Marked for deletion under")
+        pty.wait_until(
+            lambda s: "press any key" not in s and "Deleted 0 entries; 1 failed" in s,
+            description="error popup to dismiss",
+        )
         pty.send(b"q")
         assert pty.wait_exit() == 0
 
