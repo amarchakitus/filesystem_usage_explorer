@@ -48,6 +48,31 @@ results so repeated queries on the same path return instantly.
   the size fields empty); the TUI then sorts and draws bars by item count.
 - **Live progress** — optional progress counter updated every 100 entries.
 
+## Download
+
+Every [release](https://github.com/amarchakitus/filesystem_usage_explorer/releases)
+has prebuilt, fully static binaries for x86_64 and aarch64 Linux. They need
+nothing from the host (no particular glibc, no ncurses), so they run on old and
+new distributions alike, including HPC nodes where you cannot install packages:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fL -o ~/.local/bin/fue \
+  https://github.com/amarchakitus/filesystem_usage_explorer/releases/latest/download/fue-linux-$(uname -m)
+chmod +x ~/.local/bin/fue
+fue --version
+```
+
+Each release also has a `SHA256SUMS` file to check the download against
+(`sha256sum -c --ignore-missing SHA256SUMS` in the download directory).
+
+To make a release, push a version tag; the `release` workflow builds, tests
+and publishes the binaries:
+
+```sh
+git tag v1.1.0 && git push origin v1.1.0
+```
+
 ## Building
 
 The build uses standard GNU Makefile conventions and depends on a C11
@@ -119,6 +144,13 @@ fue --csv /scratch/project_2001234 > usage.csv
 
 # Exact sizes synchronized from the OSTs (slower on Lustre)
 fue --sync-size /scratch/project_2001234
+
+# Where are the files? Count entries only -- no sizes, but no per-file
+# metadata request either, so it is fast and light on Lustre (inode quotas)
+fue --count-only --depth 2 /scratch/project_2001234
+
+# The 20 largest files anywhere in the tree
+fue --top 20 /scratch/project_2001234
 ```
 
 ### Output
@@ -164,7 +196,7 @@ stdout (`Cache loaded. Cache age: ...`); in `--csv` mode it is written to stderr
 
 With `--depth N`, `fue` instead prints one row per directory up to `N` levels
 below the target, indented under its parent and sorted largest first (by
-allocated size) among its siblings. Each row covers that directory's whole
+allocated size, or by entry count with `--count-only`) among its siblings. Each row covers that directory's whole
 subtree, and the first row is the grand total:
 
 ```
@@ -182,6 +214,50 @@ subtree, and the first row is the grand total:
 `--csv` the breakdown is one row per directory, in the same order:
 `depth,path,total_size_bytes,total_blocks,reg_files,directories,symlinks,other,perm_denied_errors`.
 The cache stores only totals, so `--depth` always performs a fresh scan.
+
+### Largest files
+
+`--top N` adds a list of the `N` largest regular files anywhere under the
+target, by allocated size, after the report (or the breakdown):
+
+```
+Largest 3 files (by allocated size):
+  Allocated     Apparent  Path
+  ---------     --------  ----
+  63.80 GiB    63.80 GiB  /scratch/project_2001234/alice/simulations/run_017.zarr.zip
+  12.41 GiB    12.41 GiB  /scratch/project_2001234/bob/checkpoints/epoch_90.pt
+   9.02 GiB     9.02 GiB  /scratch/project_2001234/alice/analysis/era5_2020.nc
+```
+
+With `--csv` the list follows as its own block: `file_path,total_size_bytes,total_blocks`.
+It comes from the same single traversal (each thread keeps a small heap of its
+largest files), so it costs no extra metadata requests. Files of equal size are
+ordered by path, so the list is the same every run. A `--top` run always scans
+afresh, since the cache holds only totals.
+
+### Count-only mode
+
+`--count-only` answers "where are the files?" (an inode quota) without asking
+for any file's size. Each entry's type comes with the directory listing
+(`d_type`), so there is no `statx()` per entry -- on Lustre, no metadata-server
+round trip per file -- which makes it several times faster and much lighter on
+a shared MDT. `statx()` is used only where the file system does not report the
+type. Counts are identical to a full scan.
+
+The report and `--depth` breakdown then show counts only, the breakdown sorted
+by entry count:
+
+```
+      Entries        Files        Dirs   Denied  Path
+      -------        -----        ----   ------  ----
+   13,702,415   13,611,290      91,002        0  /scratch/project_2001234
+   12,904,377   12,850,114      54,201        0    alice/
+      ...
+```
+
+`--csv` keeps its usual columns, with `total_size_bytes` and `total_blocks`
+left empty. `--count-only` cannot be combined with `--top` (which needs sizes),
+and it neither reads nor writes the cache.
 
 ### Interactive browser
 
@@ -209,6 +285,7 @@ directories) how many entries it contains:
 | `a`                  | Toggle allocated / apparent size for bars and sorting  |
 | `s` / `n` / `c`      | Sort by size / name / item count                       |
 | `i`                  | Show details, including the allocated / apparent ratio |
+| `L`                  | Largest files in the tree; Enter goes to its folder    |
 | `?`                  | Help                                                   |
 | `q`                  | Quit                                                   |
 
@@ -216,9 +293,21 @@ directories) how many entries it contains:
 are undercounts) and `@` marks symbolic links. There are no keys to delete,
 modify or run anything.
 
+With `--count-only` the size columns are left out; rows are sorted by item
+count and the share and bars are by item count too:
+
+```
+ Items 210,788  Denied 0  [sort: items]  (--count-only: no sizes)
+  Share                  Items  Name
+  74.1% [##########]   156,103  simulations/
+  25.9% [###       ]    54,684  analysis/
+   0.0% [          ]            README.md
+```
+
 To keep memory small on very large trees, the scan stores totals for every
 directory but not individual files; a directory's files are listed the first
-time you open it. `--tui` cannot be combined with `--csv`, and like `--depth`
+time you open it. The one exception is the list behind `L`: the 1000 largest
+files by default (`--top N` changes that; not with `--count-only`). `--tui` cannot be combined with `--csv`, and like `--depth`
 it always performs a fresh scan.
 
 ## Caching
@@ -238,6 +327,9 @@ collisions are harmless — a mismatch is simply treated as a cache miss.
 - A successful run always writes the cache.
 - A subsequent run reads it and returns immediately, reporting the cache age.
 - `--no-cache` skips reading the cache but still refreshes it.
+- `--depth`, `--top` and `--tui` always scan afresh (the cache holds only
+  totals), and refresh it afterwards.
+- `--count-only` neither reads nor writes the cache, since it has no sizes.
 
 Caches do not expire automatically; delete the `fue_cache_*.bin` files (or use
 `--no-cache`) to force a recomputation.
@@ -252,8 +344,24 @@ Caches do not expire automatically; delete the `fue_cache_*.bin` files (or use
   saturated, typically somewhere around 8–16 threads. On shared systems, keep
   `-j` modest so a scan doesn't overload the metadata server for other users.
 - With multiple threads, error and warning messages may appear in any order.
+- `--count-only` trusts the type the directory listing reports; on a file
+  system that reports none (`DT_UNKNOWN`) it falls back to `statx()` for those
+  entries, so it is never wrong, only slower there.
 
 ## References
 
 - [`statx(2)` manual page](https://man7.org/linux/man-pages/man2/statx.2.html)
 - [Lazy Size on MDS (LUG 2018)](https://wiki.lustre.org/images/4/4f/LUG2018-Lazy_Size_on_MDS-Xi.pdf)
+
+## Credits
+
+`fue` was created by [CSC – IT Center for Science](https://www.csc.fi/)
+(written by Jaan Tollander de Balsch) as
+[CSCfi/filesystem_usage_explorer](https://github.com/CSCfi/filesystem_usage_explorer):
+the `statx()`-based, Lustre-aware scanner with lazy sizes, result caching and
+CSV output. This repository is a fork of it that adds parallel traversal, the
+`--depth` breakdown, the interactive browser (`--tui`), the largest-files list
+(`--top`), count-only mode (`--count-only`) and prebuilt static binaries.
+
+Both are released under the MIT License; the original copyright notice is kept
+in [LICENSE.txt](LICENSE.txt).
