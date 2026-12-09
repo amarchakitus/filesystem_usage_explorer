@@ -36,8 +36,9 @@ results so repeated queries on the same path return instantly.
 - **Per-directory breakdown** — `--depth N` reports usage for every directory
   up to `N` levels below the target, from a single traversal.
 - **Interactive browser** — `--tui` scans once, then lets you navigate the tree
-  in the terminal, gdu-style. It is strictly read-only: nothing can be deleted
-  or changed from it.
+  in the terminal, gdu/dua-style. It is read-only by default; pass
+  `--allow-delete` to opt in to a three-step deletion workflow (mark, review in
+  the Marked list, and confirm by typing `yes`).
 - **Largest files** — `--top N` also lists the `N` largest regular files
   anywhere in the tree, by allocated size (what quotas count), from the same
   single traversal: each worker keeps a small heap, so only files that make the
@@ -98,7 +99,8 @@ fue [options] <path>
 | `-d`, `--depth N`    | Break usage down by directory, `N` levels deep (see below).              |
 | `--count-only`       | Count entries only (no sizes, no per-file `statx()`); fast on Lustre.    |
 | `--top N`            | Also list the `N` largest files (by allocated size); 0 turns it off.     |
-| `--tui`              | Browse the results interactively (read-only; see below).                 |
+| `--tui`              | Browse the results interactively (read-only by default; see below).      |
+| `--allow-delete`     | Enable mark-and-confirm deletion inside `--tui`.                         |
 | `-h`, `--help`       | Show usage and exit.                                                     |
 
 Exactly one target path is required.
@@ -115,8 +117,11 @@ fue --no-cache --progress /scratch/project_2001234
 # Usage of each project directory and one level below it
 fue --depth 2 /scratch/project_2001234
 
-# Scan, then browse the tree interactively
+# Scan, then browse the tree interactively (read-only by default)
 fue --tui -j 16 /scratch/project_2001234
+
+# Browse interactively with mark-and-confirm deletion enabled
+fue --tui --allow-delete -j 16 /scratch/project_2001234
 
 # Use more threads on a large tree (or -j 1 for a gentle serial scan)
 fue -j 16 /scratch/project_2001234
@@ -268,12 +273,32 @@ directories) how many entries it contains:
 | `s` / `n` / `c`      | Sort by size / name / item count                       |
 | `i`                  | Show details, including the allocated / apparent ratio |
 | `L`                  | Largest files in the tree; Enter goes to its folder    |
+| `W`                  | Toggle deletion mode (unlocking asks to type `yes`; locking clears marks) |
+| `Space`, `d`         | Mark / unmark an entry for deletion (staging only)     |
+| `M`, `Tab`           | Open the Marked review list (`C` clears all marks)     |
+| `D`, `Ctrl-R`        | Delete marked items (only in Marked view; requires typing `yes`) |
 | `?`                  | Help                                                   |
-| `q`                  | Quit                                                   |
+| `q`                  | Quit (marked items are never deleted on quit)          |
 
 `!` marks directories containing entries that could not be read (their totals
-are undercounts) and `@` marks symbolic links. There are no keys to delete,
-modify or run anything.
+are undercounts), `@` marks symbolic links, `*` marks entries staged for
+deletion, and `+` marks entries covered by a marked parent directory.
+
+By default `--tui` is strictly read-only: nothing can be deleted or changed.
+Pass `--allow-delete` alongside `--tui` — or press `W` during an active TUI
+session and type `yes` to unlock — to enable a three-step deletion workflow
+inspired by `dua-cli`:
+
+1. **Mark** entries with `Space` or `d` while browsing (or in `L` largest files).
+   Nothing is touched on disk while marking, and quitting discards all marks.
+2. **Review** all staged entries and total reclaimable space in the Marked view
+   (`M` or `Tab`), unmarking anything you want to keep.
+3. **Confirm** by pressing `D` or `Ctrl-R` inside the Marked view and typing
+   `yes` + `Enter` (`Esc` or any other input cancels).
+
+All deletions are strictly confined under the scanned root directory and use
+`openat(..., O_NOFOLLOW)` and `unlinkat()`, so symbolic links are unlinked as
+links and never followed.
 
 With `--count-only` the size columns are left out; rows are sorted by item
 count and the share and bars are by item count too:
