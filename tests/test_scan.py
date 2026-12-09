@@ -178,6 +178,23 @@ def test_multithreaded_scans_match_serial_scan(fue: FueEnv, threads: str) -> Non
     assert parallel.stdout == serial.stdout
 
 
+def test_large_flat_directory_parallel_statx_matches_serial_and_lstat(fue: FueEnv) -> None:
+    # > 256 + 512 entries triggers flat-directory batch dispatching across workers.
+    for i in range(900):
+        (fue.root / f"item_{i:04d}.txt").touch()
+    write_file(fue.root / "big_0.bin", 65536)
+    write_file(fue.root / "big_1.bin", 32768)
+    (fue.root / "link_0").symlink_to(fue.root / "big_0.bin")
+    write_file(fue.root / "nested" / "inside.bin", 16384)
+
+    serial = fue.run(["--no-cache", "-j", "1", "--top", "3", "--csv", str(fue.root)])
+    parallel = fue.run(["--no-cache", "-j", "8", "--top", "3", "--csv", str(fue.root)])
+    assert serial.returncode == 0, serial.stderr
+    assert parallel.returncode == 0, parallel.stderr
+    assert parallel.stdout == serial.stdout
+    assert_csv_matches_lstat(fue.root, parse_csv_rows(parallel.stdout)[0])
+
+
 def test_unreadable_subdirectory_counts_permission_denied_and_continues(
     fue: FueEnv, require_non_root: None
 ) -> None:
