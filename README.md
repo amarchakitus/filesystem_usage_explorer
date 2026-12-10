@@ -300,7 +300,9 @@ directories) how many entries it contains:
 
 `!` marks directories containing entries that could not be read (their totals
 are undercounts), `@` marks symbolic links, `*` marks entries staged for
-deletion, and `+` marks entries covered by a marked parent directory.
+deletion, and `+` marks entries covered by a marked parent directory. Color is
+enabled automatically on color terminals (adapting to your terminal background)
+and disabled when `NO_COLOR` is set.
 
 By default `--tui` is strictly read-only: nothing can be deleted or changed.
 Pass `--allow-delete` alongside `--tui` — or press `W` during an active TUI
