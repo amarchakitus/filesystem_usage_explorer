@@ -289,6 +289,7 @@ directories) how many entries it contains:
 | `a`                  | Toggle allocated / apparent size for bars and sorting  |
 | `s` / `n` / `c`      | Sort by size / name / item count                       |
 | `i`                  | Show details, including the allocated / apparent ratio |
+| `r` / `R`            | Rescan highlighted directory / current directory in place (`-j` threads) |
 | `L`                  | Largest files in the tree; Enter goes to its folder    |
 | `W`                  | Toggle deletion mode (unlocking asks to type `yes`; locking clears marks) |
 | `Space`, `d`         | Mark / unmark an entry for deletion (staging only)     |
