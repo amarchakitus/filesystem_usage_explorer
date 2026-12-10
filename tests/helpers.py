@@ -275,14 +275,17 @@ class PtySession:
         tmpdir: Path,
         rows: int = 24,
         cols: int = 100,
+        extra_env: dict[str, str] | None = None,
     ) -> None:
         self.args = args
         self.tmpdir = tmpdir
         self.rows = rows
         self.cols = cols
+        self.extra_env = extra_env
         self.master_fd: int | None = None
         self.proc: subprocess.Popen[bytes] | None = None
         self.screen = TerminalScreen(rows, cols)
+        self._raw_chunks: list[str] = []
 
     def __enter__(self) -> PtySession:
         master_fd, slave_fd = pty.openpty()
@@ -290,9 +293,12 @@ class PtySession:
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
 
         env = os.environ.copy()
+        env.pop("NO_COLOR", None)
         env["TMPDIR"] = str(self.tmpdir)
         env["TERM"] = "xterm"
         env["LC_ALL"] = "C.UTF-8"
+        if self.extra_env:
+            env.update(self.extra_env)
 
         self.master_fd = master_fd
         try:
@@ -326,6 +332,10 @@ class PtySession:
     def text(self) -> str:
         return self.screen.text()
 
+    @property
+    def raw(self) -> str:
+        return "".join(self._raw_chunks)
+
     def _read_available(self, timeout: float) -> bool:
         assert self.master_fd is not None
         ready, _, _ = select.select([self.master_fd], [], [], timeout)
@@ -339,7 +349,9 @@ class PtySession:
             raise
         if not chunk:
             return False
-        self.screen.feed(chunk.decode("utf-8", errors="replace"))
+        decoded = chunk.decode("utf-8", errors="replace")
+        self._raw_chunks.append(decoded)
+        self.screen.feed(decoded)
         return True
 
     def wait_until(

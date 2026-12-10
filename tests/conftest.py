@@ -38,8 +38,15 @@ class FueEnv:
         self._chmod_restore.append((path, restore))
         os.chmod(path, mode)
 
-    def pty(self, args: list[str], *, rows: int = 24, cols: int = 100) -> PtySession:
-        return PtySession(args, tmpdir=self.cache_dir, rows=rows, cols=cols)
+    def pty(
+        self,
+        args: list[str],
+        *,
+        rows: int = 24,
+        cols: int = 100,
+        extra_env: dict[str, str] | None = None,
+    ) -> PtySession:
+        return PtySession(args, tmpdir=self.cache_dir, rows=rows, cols=cols, extra_env=extra_env)
 
     def restore_permissions(self) -> None:
         for path, mode in reversed(self._chmod_restore):
