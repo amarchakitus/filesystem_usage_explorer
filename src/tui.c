@@ -153,6 +153,17 @@ static void stats_sub(struct stats *dst, const struct stats *src) {
     dst->total_processed = sat_sub(dst->total_processed, src->total_processed);
 }
 
+static void stats_add_tui(struct stats *dst, const struct stats *src) {
+    dst->total_size += src->total_size;
+    dst->total_blocks += src->total_blocks;
+    dst->reg_count += src->reg_count;
+    dst->dir_count += src->dir_count;
+    dst->sym_count += src->sym_count;
+    dst->other_count += src->other_count;
+    dst->perm_denied_count += src->perm_denied_count;
+    dst->total_processed += src->total_processed;
+}
+
 /* List the files of node's directory, or return the copy read earlier.
  * Returns NULL only on allocation failure. */
 static struct file_list *load_files(struct tui *ui, size_t node) {
@@ -971,15 +982,15 @@ static void draw(struct tui *ui) {
     } else if (ui->allow_delete) {
         snprintf(buf, sizeof(buf),
                  ui->count_only
-                     ? " Enter open  Left back  Space mark  M marked  n/c sort  i info  ? help  q quit"
-                     : " Enter open  Left back  Space mark  M marked  a size  s/n/c sort  "
-                       "L largest  ? help  q quit");
+                     ? " Enter open  Left back  r rescan  Space mark  M marked  n/c sort  ? help  q quit"
+                     : " Enter open  Left back  r rescan  Space mark  M marked  a size  s/n/c sort  "
+                       "? help  q quit");
     } else {
         snprintf(buf, sizeof(buf),
                  ui->count_only
-                     ? " Enter open  Left back  n/c sort  i info  ? help  q quit"
-                     : " Enter open  Left back  a toggle size  s/n/c sort  "
-                       "L largest files  i info  ? help  q quit");
+                     ? " Enter open  Left back  r rescan  n/c sort  i info  ? help  q quit"
+                     : " Enter open  Left back  r rescan  a size  s/n/c sort  "
+                       "L largest  i info  ? help  q quit");
     }
     attron(A_REVERSE);
     mvhline(LINES - 1, 0, ' ', COLS);
@@ -1219,6 +1230,259 @@ static void prune_top_files(struct tui *ui, const char *rel, bool is_dir) {
         }
     }
     ui->topf->count = out;
+}
+
+/* Remove marks equal to or inside directory `rel` (or all marks if rel is "").
+ * Returns the number of marks removed. */
+static size_t prune_marks_under(struct tui *ui, const char *rel) {
+    if (ui->nmarks == 0) {
+        return 0;
+    }
+    if (rel[0] == '\0') {
+        size_t removed = ui->nmarks;
+        clear_all_marks(ui);
+        return removed;
+    }
+    size_t out = 0;
+    size_t removed = 0;
+    for (size_t i = 0; i < ui->nmarks; i++) {
+        const char *mrel = ui->marks[i].rel_path;
+        if (strcmp(mrel, rel) == 0 || rel_is_under(mrel, rel)) {
+            free(ui->marks[i].rel_path);
+            removed++;
+        } else {
+            ui->marks[out++] = ui->marks[i];
+        }
+    }
+    ui->nmarks = out;
+    return removed;
+}
+
+struct rescan_progress_ui {
+    const char *label;
+};
+
+static void draw_rescan_progress(uint64_t processed, void *user_data) {
+    const struct rescan_progress_ui *p = user_data;
+    char prefix[128];
+    if (processed > 0) {
+        char num[32];
+        format_commas(processed, num, sizeof(num));
+        snprintf(prefix, sizeof(prefix), " Rescanning [%s entries]: ", num);
+    } else {
+        snprintf(prefix, sizeof(prefix), " Rescanning: ");
+    }
+
+    int max_w = COLS > 1 ? COLS - 1 : 0;
+    int plen = (int)strlen(prefix);
+    move(LINES - 1, 0);
+    if (plen >= max_w) {
+        addnstr(prefix, max_w);
+    } else {
+        addstr(prefix);
+        int avail = max_w - plen;
+        size_t llen = strlen(p->label);
+        if ((int)llen <= avail) {
+            addstr(p->label);
+        } else if (avail > 3) {
+            addstr("...");
+            addstr(p->label + llen - (size_t)(avail - 3));
+        } else if (avail > 0) {
+            addnstr(p->label, avail);
+        }
+    }
+    clrtoeol();
+    refresh();
+}
+
+/* Re-scan `target_node`'s subtree in parallel using ui->nthreads, splice the
+ * updated nodes into ui->t, propagate deltas to ancestors, refresh top_files
+ * and marks, rebuild the directory index, and redraw the current view. */
+static void rescan_node(struct tui *ui, size_t target_node) {
+    if (target_node >= ui->t->count || ui->t->nodes[target_node].deleted) {
+        return;
+    }
+
+    char full_path[PATH_MAX];
+    dir_tree_path(ui->t, target_node, full_path, sizeof(full_path));
+    char rel_path[PATH_MAX];
+    node_rel_path(ui->t, target_node, rel_path, sizeof(rel_path));
+    const char *label = target_node == 0 ? full_path : rel_path;
+
+    struct rescan_progress_ui prog = {.label = label};
+    draw_rescan_progress(0, &prog);
+
+    struct dir_tree sub = {0};
+    struct top_files sub_top = {0};
+    int scan_err = 0;
+    size_t top_cap = (ui->topf && !ui->count_only) ? ui->topf->cap : 0;
+    bool ok = rescan_directory_parallel(full_path, ui->flags_statx, ui->nthreads, ui->count_only,
+                                        top_cap, draw_rescan_progress, &prog, &sub, &sub_top,
+                                        &scan_err);
+
+    if (!ok) {
+        dir_tree_free(&sub);
+        top_files_free(&sub_top);
+        if (target_node != 0 && (scan_err == ENOENT || scan_err == ENOTDIR)) {
+            struct stats old_s = ui->t->nodes[target_node].s;
+            size_t parent = ui->t->nodes[target_node].parent;
+            subtract_from_ancestors(ui->t, parent, &old_s);
+            mark_subtree_deleted(ui, target_node);
+            prune_top_files(ui, rel_path, true);
+            size_t cleared = prune_marks_under(ui, rel_path);
+            if (parent < ui->t->count) {
+                free_file_list(ui->files[parent]);
+                ui->files[parent] = NULL;
+            }
+            while (ui->cur != 0 && ui->t->nodes[ui->cur].deleted) {
+                ui->cur = ui->t->nodes[ui->cur].parent;
+            }
+            if (ui->back_node != 0 && ui->t->nodes[ui->back_node].deleted) {
+                while (ui->back_node != 0 && ui->t->nodes[ui->back_node].deleted) {
+                    ui->back_node = ui->t->nodes[ui->back_node].parent;
+                }
+                free(ui->back_name);
+                ui->back_name = NULL;
+            }
+            dir_index_free(&ui->ix);
+            dir_index_build(ui->t, &ui->ix);
+            ui->modified = true;
+            open_node(ui, ui->cur, SIZE_MAX);
+            if (cleared > 0) {
+                snprintf(ui->notice, sizeof(ui->notice),
+                         " Rescan: %.120s/ no longer exists (removed; cleared %zu mark(s)).", label,
+                         cleared);
+            } else {
+                snprintf(ui->notice, sizeof(ui->notice),
+                         " Rescan: %.120s/ no longer exists (removed from view).", label);
+            }
+        } else {
+            snprintf(ui->notice, sizeof(ui->notice), " Rescan failed for %.120s: %s", label,
+                     strerror(scan_err ? scan_err : EIO));
+        }
+        return;
+    }
+
+    size_t old_count = ui->t->count;
+    size_t added_nodes = sub.count > 1 ? sub.count - 1 : 0;
+    if (added_nodes > 0) {
+        struct file_list **grown =
+            realloc(ui->files, (old_count + added_nodes) * sizeof(*ui->files));
+        if (!grown) {
+            dir_tree_free(&sub);
+            top_files_free(&sub_top);
+            snprintf(ui->notice, sizeof(ui->notice), " Rescan failed: out of memory.");
+            return;
+        }
+        memset(grown + old_count, 0, added_nodes * sizeof(*grown));
+        ui->files = grown;
+    }
+
+    /* Mark all previous descendants of target_node deleted (keeping target_node
+     * itself at its existing index), and drop cached file listings. */
+    free_file_list(ui->files[target_node]);
+    ui->files[target_node] = NULL;
+    for (size_t i = target_node + 1; i < old_count; i++) {
+        if (!ui->t->nodes[i].deleted) {
+            size_t p = ui->t->nodes[i].parent;
+            if (p == target_node || ui->t->nodes[p].deleted) {
+                ui->t->nodes[i].deleted = true;
+                free_file_list(ui->files[i]);
+                ui->files[i] = NULL;
+            }
+        }
+    }
+
+    /* Append newly discovered descendants at [old_count ..], preserving the
+     * parent < index invariant. */
+    int base_depth = ui->t->nodes[target_node].depth;
+    bool splice_oom = false;
+    for (size_t k = 1; k < sub.count; k++) {
+        size_t sp = sub.nodes[k].parent;
+        size_t mapped_parent = sp == 0 ? target_node : old_count + (sp - 1);
+        size_t idx = dir_tree_add(ui->t, dir_node_name(&sub, k), mapped_parent,
+                                  base_depth + sub.nodes[k].depth, &sub.nodes[k].s);
+        if (idx == SIZE_MAX) {
+            splice_oom = true;
+            ui->dirty_cache = true;
+            break;
+        }
+    }
+
+    struct stats old_s = ui->t->nodes[target_node].s;
+    struct stats new_s = sub.nodes[0].s;
+    ui->t->nodes[target_node].s = new_s;
+    if (target_node != 0) {
+        size_t anc = ui->t->nodes[target_node].parent;
+        for (;;) {
+            stats_sub(&ui->t->nodes[anc].s, &old_s);
+            stats_add_tui(&ui->t->nodes[anc].s, &new_s);
+            if (anc == 0) {
+                break;
+            }
+            anc = ui->t->nodes[anc].parent;
+        }
+    }
+
+    if (ui->topf && !ui->count_only && ui->topf->cap > 0) {
+        if (target_node == 0) {
+            size_t cap = ui->topf->cap;
+            top_files_free(ui->topf);
+            ui->topf->cap = cap;
+        } else {
+            prune_top_files(ui, rel_path, true);
+        }
+        top_files_merge_sorted(ui->topf, &sub_top);
+    }
+
+    size_t cleared_marks = prune_marks_under(ui, rel_path);
+
+    dir_tree_free(&sub);
+    top_files_free(&sub_top);
+
+    if (ui->back_node != 0 && ui->t->nodes[ui->back_node].deleted) {
+        while (ui->back_node != 0 && ui->t->nodes[ui->back_node].deleted) {
+            ui->back_node = ui->t->nodes[ui->back_node].parent;
+        }
+        free(ui->back_name);
+        ui->back_name = NULL;
+    }
+
+    dir_index_free(&ui->ix);
+    dir_index_build(ui->t, &ui->ix);
+    ui->modified = true;
+    open_node(ui, ui->cur, target_node != ui->cur ? target_node : SIZE_MAX);
+
+    uint64_t items = new_s.reg_count + new_s.dir_count + new_s.sym_count + new_s.other_count;
+    char items_buf[32];
+    format_commas(items > 0 ? items - 1 : 0, items_buf, sizeof(items_buf));
+    const char *disp = target_node == 0 ? "." : dir_node_name(ui->t, target_node);
+
+    if (splice_oom) {
+        snprintf(ui->notice, sizeof(ui->notice),
+                 " Rescanned %.120s/ (partial: out of memory).", disp);
+    } else if (ui->count_only) {
+        if (cleared_marks > 0) {
+            snprintf(ui->notice, sizeof(ui->notice),
+                     " Rescanned %.120s/ (%s items; cleared %zu mark(s))", disp, items_buf,
+                     cleared_marks);
+        } else {
+            snprintf(ui->notice, sizeof(ui->notice), " Rescanned %.120s/ (%s items)", disp,
+                     items_buf);
+        }
+    } else {
+        char sz_buf[32];
+        format_size(ui->apparent ? new_s.total_size : new_s.total_blocks * 512, sz_buf,
+                    sizeof(sz_buf));
+        if (cleared_marks > 0) {
+            snprintf(ui->notice, sizeof(ui->notice),
+                     " Rescanned %.120s/ (%s, %s items; cleared %zu mark(s))", disp, sz_buf,
+                     items_buf, cleared_marks);
+        } else {
+            snprintf(ui->notice, sizeof(ui->notice), " Rescanned %.120s/ (%s, %s items)", disp,
+                     sz_buf, items_buf);
+        }
+    }
 }
 
 struct delete_progress_ui {
@@ -1485,6 +1749,7 @@ static void show_help(bool allow_delete) {
         "a                  Toggle allocated / apparent size",
         "s / n / c          Sort by size / name / item count",
         "i                  Show details of the selected entry",
+        "r / R              Rescan highlighted dir / current directory",
         "L                  Largest files in the whole tree (Enter",
         "                   goes to a file's directory; L/Left back)",
         "W                  Enable deletion mode (asks to confirm)",
@@ -1503,6 +1768,7 @@ static void show_help(bool allow_delete) {
         "a                  Toggle allocated / apparent size",
         "s / n / c          Sort by size / name / item count",
         "i                  Show details of the selected entry",
+        "r / R              Rescan highlighted dir / current directory",
         "L                  Largest files in the tree (Enter jumps)",
         "Space, d           Mark / unmark entry for deletion",
         "M, Tab             Review marked items (C clears all)",
@@ -1715,6 +1981,27 @@ bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, int nth
         case 'i':
             if (ui.nrows > 0 && ui.rows[ui.sel].type != ENTRY_PARENT) {
                 show_info(&ui, &ui.rows[ui.sel]);
+            }
+            break;
+        case 'r':
+            if (ui.view != VIEW_DIR) {
+                snprintf(ui.notice, sizeof(ui.notice),
+                         " Return to directory view to rescan (r/R).");
+            } else if (ui.nrows == 0 || ui.rows[ui.sel].type == ENTRY_PARENT) {
+                rescan_node(&ui, ui.cur);
+            } else if (ui.rows[ui.sel].type == ENTRY_DIR && ui.rows[ui.sel].node != SIZE_MAX) {
+                rescan_node(&ui, ui.rows[ui.sel].node);
+            } else {
+                snprintf(ui.notice, sizeof(ui.notice),
+                         " Highlight a directory to rescan (or press R to rescan current dir).");
+            }
+            break;
+        case 'R':
+            if (ui.view != VIEW_DIR) {
+                snprintf(ui.notice, sizeof(ui.notice),
+                         " Return to directory view to rescan (r/R).");
+            } else {
+                rescan_node(&ui, ui.cur);
             }
             break;
         case 'L':
