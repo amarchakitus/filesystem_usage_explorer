@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import shutil
+
 import pytest
 
 from tests.conftest import FueEnv
-from tests.helpers import write_file
+from tests.helpers import parse_csv_rows, write_file
 
 pytestmark = pytest.mark.usefixtures("require_tui")
 
@@ -134,6 +136,131 @@ def test_tui_count_only_hides_sizes_and_defaults_to_item_sort(fue: FueEnv) -> No
         assert "[sort: items]" in screen
         assert "many/" in screen
         assert "Allocated" not in screen
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+
+def test_tui_rescan_highlighted_dir_updates_subtree_totals_top_and_cache(fue: FueEnv) -> None:
+    write_file(fue.root / "alpha" / "a.bin", 8192)
+    write_file(fue.root / "beta" / "b.bin", 16384)
+
+    with fue.pty(["--tui", "-j", "4", str(fue.root)]) as pty:
+        pty.wait_for("Enter open")
+        # Sort by name, then jump to row 0 (`alpha/`).
+        pty.send(b"n")
+        pty.wait_for("[sort: name]")
+        pty.send(b"g")
+
+        # Mutate both `alpha` and `beta` on disk while the TUI is running,
+        # then press `r` ONLY on `alpha/`.
+        write_file(fue.root / "alpha" / "nested" / "huge.bin", 131072)
+        write_file(fue.root / "beta" / "unseen.bin", 65536)
+
+        pty.send(b"r")
+        pty.wait_for("Rescanned alpha/")
+
+        # Enter `alpha/` — newly discovered `nested/` subdir must appear.
+        pty.send(b"\r")
+        inside_alpha = pty.wait_for("nested/")
+        assert "a.bin" in inside_alpha
+
+        # Largest files view (`L`) must include `alpha/nested/huge.bin` and NOT `beta/unseen.bin`.
+        pty.send(b"L")
+        top_screen = pty.wait_for("Left/L back")
+        assert "alpha/nested/huge.bin" in top_screen
+        assert "beta/unseen.bin" not in top_screen
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+    # Quitting after a rescan refreshes the on-disk v2 cache with the updated totals.
+    cached = fue.run(["--csv", str(fue.root)])
+    assert cached.returncode == 0
+    assert "Cache hit" in cached.stderr
+    row = parse_csv_rows(cached.stdout)[0]
+    # 3 reg files known to the rescanned tree: alpha/a.bin, alpha/nested/huge.bin, beta/b.bin
+    assert int(row["reg_files"]) == 3
+
+
+def test_tui_rescan_current_dir_with_uppercase_R_and_count_only(fue: FueEnv) -> None:
+    write_file(fue.root / "dir_a" / "f1.txt", 16)
+
+    with fue.pty(["--count-only", "--tui", "-j", "4", str(fue.root)]) as pty:
+        pty.wait_for("q quit")
+        # Enter `dir_a/`.
+        pty.send(b"\r")
+        pty.wait_for("f1.txt")
+
+        # Add 3 files + a subdir with 1 file inside `dir_a/` and press `R`.
+        for name in ("f2.txt", "f3.txt", "f4.txt"):
+            write_file(fue.root / "dir_a" / name, 16)
+        write_file(fue.root / "dir_a" / "sub" / "f5.txt", 16)
+
+        pty.send(b"R")
+        rescanned = pty.wait_for("Rescanned dir_a/ (6 items)")
+        assert "sub/" in rescanned
+        assert "f4.txt" in rescanned
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+
+def test_tui_rescan_externally_deleted_dir_removes_it_from_view(fue: FueEnv) -> None:
+    gone = fue.root / "aaa_gone"
+    write_file(gone / "old.bin", 16384)
+    write_file(fue.root / "zzz_stay" / "keep.bin", 8192)
+
+    with fue.pty(["--no-cache", "--tui", str(fue.root)]) as pty:
+        pty.wait_for("Enter open")
+        pty.send(b"n")
+        pty.wait_for("[sort: name]")
+
+        shutil.rmtree(gone)
+        pty.send(b"r")
+        screen = pty.wait_for("no longer exists (removed from view)")
+        listing = "\n".join(screen.splitlines()[:-1])
+        assert "aaa_gone/" not in listing
+        assert "zzz_stay/" in listing
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+
+def test_tui_rescan_on_regular_file_shows_hint(fue: FueEnv) -> None:
+    write_file(fue.root / "only_file.txt", 4096)
+
+    with fue.pty(["--no-cache", "--tui", str(fue.root)]) as pty:
+        pty.wait_for("Enter open")
+        pty.send(b"r")
+        pty.wait_for("Highlight a directory to rescan (or press R to rescan current dir).")
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+
+def test_tui_rescan_clears_marks_inside_rescanned_dir_only(fue: FueEnv) -> None:
+    write_file(fue.root / "dir_a" / "a.bin", 8192)
+    write_file(fue.root / "dir_b" / "b.bin", 16384)
+
+    with fue.pty(["--no-cache", "--tui", "--allow-delete", str(fue.root)]) as pty:
+        pty.wait_for("Enter open")
+        pty.send(b"n")
+        pty.wait_for("[sort: name]")
+        pty.send(b"g")
+
+        # Mark both `dir_a/` and `dir_b/`.
+        pty.send(b" ")
+        pty.wait_for("[marked: 1")
+        pty.send(b"j")
+        pty.send(b" ")
+        pty.wait_for("[marked: 2")
+
+        # Move back to `dir_a/` and rescan it: its mark is cleared, `dir_b/` stays marked.
+        pty.send(b"k")
+        pty.send(b"r")
+        screen = pty.wait_for("cleared 1 mark(s)")
+        assert "[marked: 1" in screen
 
         pty.send(b"q")
         assert pty.wait_exit() == 0
