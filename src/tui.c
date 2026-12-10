@@ -774,6 +774,88 @@ static void draw_text(WINDOW *win, int y, int x, const char *str, int width) {
     draw_text_ex(win, y, x, str, width, false);
 }
 
+/* ---- color palette (dua/gdu style; disabled on NO_COLOR or mono terms) ---- */
+
+enum color_id {
+    CP_NONE = 0,
+    CP_HEADER = 1,        /* title / status hints bar */
+    CP_HEADER_DANGER = 2, /* Marked review / active deletion bar */
+    CP_NOTICE = 3,        /* transient notice / active rescan bar */
+    CP_DIR = 4,           /* directory names, sort tag, info border */
+    CP_LINK = 5,          /* symlinks and '@' flag */
+    CP_SIZE = 6,          /* allocated / apparent sizes */
+    CP_BAR_LOW = 7,       /* usage bar < 40% */
+    CP_BAR_MID = 8,       /* usage bar 40%..74% */
+    CP_BAR_HIGH = 9,      /* usage bar >= 75% */
+    CP_MARK = 10,         /* marked entries, '*'/'+' gutter, danger border */
+    CP_WARN = 11,         /* '!' flag, Denied > 0, warnings */
+};
+
+static bool g_use_color = false;
+
+static void init_tui_colors(void) {
+    g_use_color = false;
+    const char *no_color = getenv("NO_COLOR");
+    if (no_color && no_color[0] != '\0') {
+        return;
+    }
+    if (!has_colors() || start_color() == ERR) {
+        return;
+    }
+    short bg = (use_default_colors() == OK) ? -1 : COLOR_BLACK;
+    init_pair(CP_HEADER, COLOR_BLACK, COLOR_CYAN);
+    init_pair(CP_HEADER_DANGER, COLOR_WHITE, COLOR_RED);
+    init_pair(CP_NOTICE, COLOR_BLACK, COLOR_YELLOW);
+    init_pair(CP_DIR, COLOR_CYAN, bg);
+    init_pair(CP_LINK, COLOR_MAGENTA, bg);
+    init_pair(CP_SIZE, COLOR_GREEN, bg);
+    init_pair(CP_BAR_LOW, COLOR_GREEN, bg);
+    init_pair(CP_BAR_MID, COLOR_YELLOW, bg);
+    init_pair(CP_BAR_HIGH, COLOR_RED, bg);
+    init_pair(CP_MARK, COLOR_RED, bg);
+    init_pair(CP_WARN, COLOR_YELLOW, bg);
+    g_use_color = true;
+}
+
+static attr_t cp_attr(enum color_id id) {
+    return g_use_color ? COLOR_PAIR(id) : 0;
+}
+
+static short cp_id(enum color_id id) {
+    return g_use_color ? (short)id : 0;
+}
+
+static attr_t bar_band_attr(enum color_id id) {
+    return g_use_color ? (COLOR_PAIR(id) | A_BOLD) : A_REVERSE;
+}
+
+static enum color_id usage_bar_color(int filled) {
+    if (filled >= 8) {
+        return CP_BAR_HIGH;
+    }
+    if (filled >= 4) {
+        return CP_BAR_MID;
+    }
+    return CP_BAR_LOW;
+}
+
+/* Draw an ASCII summary segment at (y, *cur_x), clipping cleanly at COLS. */
+static void draw_seg(int y, int *cur_x, attr_t attr, const char *s) {
+    if (!s || *s == '\0' || *cur_x >= COLS) {
+        return;
+    }
+    int avail = COLS - *cur_x;
+    if (attr) {
+        attron(attr);
+    }
+    draw_text(stdscr, y, *cur_x, s, avail);
+    if (attr) {
+        attroff(attr);
+    }
+    size_t len = strlen(s);
+    *cur_x += (int)len > avail ? avail : (int)len;
+}
+
 static void draw(struct tui *ui) {
     const struct dir_node *cur = &ui->t->nodes[ui->cur];
     char path[PATH_MAX], buf[320], alloc_buf[32], size_buf[32], items_buf[32], denied_buf[32];
@@ -796,7 +878,8 @@ static void draw(struct tui *ui) {
 
     /* Title bar: the directory or view being shown. */
     dir_tree_path(ui->t, ui->cur, path, sizeof(path));
-    attron(A_REVERSE);
+    attr_t title_attr = bar_band_attr(ui->view == VIEW_MARKED ? CP_HEADER_DANGER : CP_HEADER);
+    attron(title_attr);
     mvhline(0, 0, ' ', COLS);
     mvprintw(0, 1, "fue %s  ", FUE_VERSION);
     if (ui->view == VIEW_TOP) {
@@ -805,7 +888,7 @@ static void draw(struct tui *ui) {
         printw("Marked for deletion under ");
     }
     draw_text_ex(stdscr, 0, getcurx(stdscr), path, COLS - getcurx(stdscr) - 1, true);
-    attroff(A_REVERSE);
+    attroff(title_attr);
 
     /* Totals for this directory (or marked set). */
     uint64_t cur_entries = cur->s.reg_count + cur->s.dir_count + cur->s.sym_count + cur->s.other_count;
@@ -814,22 +897,35 @@ static void draw(struct tui *ui) {
     format_commas(cur_entries > 0 ? cur_entries - 1 : 0, items_buf, sizeof(items_buf));
     format_commas(cur->s.perm_denied_count, denied_buf, sizeof(denied_buf));
     static const char *sort_names[] = {"size", "name", "items"};
-    if (ui->count_only) {
-        snprintf(buf, sizeof(buf),
-                 " Items %s  Denied %s  [sort: %s]%s  (--count-only: no sizes)",
-                 items_buf, denied_buf, sort_names[ui->sort], mark_info);
-    } else {
-        const char *tag = ui->view == VIEW_TOP
-                              ? "  [largest files; share is of the whole tree]"
-                              : ui->view == VIEW_MARKED
-                                    ? "  [review before deleting; D/Ctrl-R confirms]"
-                                    : "";
-        snprintf(buf, sizeof(buf), " Allocated %s  Apparent %s  Items %s  Denied %s  [sort: %s]%s%s",
-                 alloc_buf, size_buf, items_buf, denied_buf, sort_names[ui->sort], mark_info, tag);
-    }
-    draw_text(stdscr, 1, 0, buf, COLS);
+    char sort_tag[32];
+    snprintf(sort_tag, sizeof(sort_tag), "  [sort: %s]", sort_names[ui->sort]);
 
-    /* Column headings; the size that bars and shares are based on is bold. */
+    int sx = 0;
+    if (!ui->count_only) {
+        draw_seg(1, &sx, 0, " Allocated ");
+        draw_seg(1, &sx, cp_attr(CP_SIZE) | (ui->apparent ? 0 : A_BOLD), alloc_buf);
+        draw_seg(1, &sx, 0, "  Apparent ");
+        draw_seg(1, &sx, cp_attr(CP_SIZE) | (ui->apparent ? A_BOLD : 0), size_buf);
+        draw_seg(1, &sx, 0, "  Items ");
+    } else {
+        draw_seg(1, &sx, 0, " Items ");
+    }
+    draw_seg(1, &sx, A_BOLD, items_buf);
+    draw_seg(1, &sx, 0, "  Denied ");
+    draw_seg(1, &sx, cur->s.perm_denied_count > 0 ? (cp_attr(CP_WARN) | A_BOLD) : 0, denied_buf);
+    draw_seg(1, &sx, cp_attr(CP_DIR), sort_tag);
+    if (mark_info[0] != '\0') {
+        draw_seg(1, &sx, cp_attr(CP_MARK) | A_BOLD, mark_info);
+    }
+    if (ui->count_only) {
+        draw_seg(1, &sx, cp_attr(CP_WARN), "  (--count-only: no sizes)");
+    } else if (ui->view == VIEW_TOP) {
+        draw_seg(1, &sx, A_DIM, "  [largest files; share is of the whole tree]");
+    } else if (ui->view == VIEW_MARKED) {
+        draw_seg(1, &sx, cp_attr(CP_WARN), "  [review before deleting; D/Ctrl-R confirms]");
+    }
+
+    /* Column headings; the metric that bars and shares are based on is bold. */
     mvprintw(2, 0, " ");
     if (!ui->count_only) {
         attron(A_UNDERLINE | (ui->apparent ? 0 : A_BOLD));
@@ -845,9 +941,9 @@ static void draw(struct tui *ui) {
     printw("%6s", "Share");
     attroff(A_UNDERLINE);
     printw(" %-*s ", BAR_WIDTH + 2, "");
-    attron(A_UNDERLINE);
+    attron(A_UNDERLINE | (ui->count_only ? A_BOLD : 0));
     printw("%9s", "Items");
-    attroff(A_UNDERLINE);
+    attroff(A_UNDERLINE | A_BOLD);
     printw("  ");
     attron(A_UNDERLINE);
     printw("Name");
@@ -881,7 +977,9 @@ static void draw(struct tui *ui) {
                 : ui->view == VIEW_MARKED
                       ? "(no items marked for deletion; press Space or d while browsing to mark)"
                       : "(empty directory)";
+        attron(A_DIM);
         mvprintw(list_top, 1, "%s", empty_msg);
+        attroff(A_DIM);
     }
     for (int r = 0; r < view && ui->top + (size_t)r < ui->nrows; r++) {
         size_t i = ui->top + (size_t)r;
@@ -903,7 +1001,14 @@ static void draw(struct tui *ui) {
                 }
             }
         }
+        bool is_marked = (mark_ch == '*' || mark_ch == '+');
+        if (is_marked) {
+            attron(cp_attr(CP_MARK) | A_BOLD);
+        }
         mvaddch(y, 0, mark_ch);
+        if (is_marked) {
+            attroff(cp_attr(CP_MARK) | A_BOLD);
+        }
 
         if (e->type == ENTRY_PARENT) {
             if (ui->count_only) {
@@ -913,7 +1018,7 @@ static void draw(struct tui *ui) {
             }
         } else {
             uint64_t bytes = entry_bytes(ui, e);
-            char share[16], bar[BAR_WIDTH + 1];
+            char share[16], bar_fill[BAR_WIDTH + 1], bar_pad[BAR_WIDTH + 1];
             format_size(e->blocks * 512, alloc_buf, sizeof(alloc_buf));
             format_size(e->size, size_buf, sizeof(size_buf));
             snprintf(share, sizeof(share), "%5.1f%%", total ? 100.0 * (double)bytes / (double)total : 0.0);
@@ -921,44 +1026,109 @@ static void draw(struct tui *ui) {
             if (filled > BAR_WIDTH) {
                 filled = BAR_WIDTH;
             }
-            memset(bar, '#', (size_t)filled);
-            memset(bar + filled, ' ', (size_t)(BAR_WIDTH - filled));
-            bar[BAR_WIDTH] = '\0';
+            memset(bar_fill, '#', (size_t)filled);
+            bar_fill[filled] = '\0';
+            memset(bar_pad, ' ', (size_t)(BAR_WIDTH - filled));
+            bar_pad[BAR_WIDTH - filled] = '\0';
             if (e->type == ENTRY_DIR) {
                 format_commas(entry_items(ui, e), items_buf, sizeof(items_buf));
             } else {
                 items_buf[0] = '\0';
             }
             char flag = entry_denied(ui, e) > 0 ? '!' : e->type == ENTRY_LINK ? '@' : ' ';
-            if (ui->count_only) {
-                mvprintw(y, 1, "%6s [%s] %9s %c", share, bar, items_buf, flag);
+            enum color_id bcol = usage_bar_color(filled);
+
+            move(y, 1);
+            if (!ui->count_only) {
+                attr_t a_attr = cp_attr(CP_SIZE) | (ui->apparent ? 0 : A_BOLD);
+                attr_t s_attr = cp_attr(CP_SIZE) | (ui->apparent ? A_BOLD : 0);
+                attron(a_attr);
+                printw("%11s", alloc_buf);
+                attroff(a_attr);
+                addch(' ');
+                attron(s_attr);
+                printw("%11s", size_buf);
+                attroff(s_attr);
+                addch(' ');
+            }
+            attr_t share_attr = filled > 0 ? cp_attr(bcol) : A_DIM;
+            attron(share_attr);
+            printw("%6s", share);
+            attroff(share_attr);
+            addch(' ');
+            attron(A_DIM);
+            addch('[');
+            attroff(A_DIM);
+            if (filled > 0) {
+                attron(cp_attr(bcol) | (bcol == CP_BAR_HIGH ? A_BOLD : 0));
+                addstr(bar_fill);
+                attroff(cp_attr(bcol) | (bcol == CP_BAR_HIGH ? A_BOLD : 0));
+            }
+            if (filled < BAR_WIDTH) {
+                addstr(bar_pad);
+            }
+            attron(A_DIM);
+            addch(']');
+            attroff(A_DIM);
+            addch(' ');
+            if (ui->count_only && e->type == ENTRY_DIR) {
+                attron(A_BOLD);
+                printw("%9s", items_buf);
+                attroff(A_BOLD);
             } else {
-                mvprintw(y, 1, "%11s %11s %6s [%s] %9s %c", alloc_buf, size_buf, share, bar,
-                         items_buf, flag);
+                printw("%9s", items_buf);
+            }
+            addch(' ');
+            if (flag == '!') {
+                attron(cp_attr(CP_WARN) | A_BOLD);
+                addch(flag);
+                attroff(cp_attr(CP_WARN) | A_BOLD);
+            } else if (flag == '@') {
+                attron(cp_attr(CP_LINK) | A_BOLD);
+                addch(flag);
+                attroff(cp_attr(CP_LINK) | A_BOLD);
+            } else {
+                addch(flag);
             }
         }
 
         int name_x = getcurx(stdscr);
         bool is_dir = e->type == ENTRY_DIR || e->type == ENTRY_PARENT;
-        if (is_dir) {
-            attron(A_BOLD);
+        attr_t name_attr = 0;
+        if (is_marked) {
+            name_attr = cp_attr(CP_MARK) | (is_dir ? A_BOLD : 0);
+        } else if (is_dir) {
+            name_attr = cp_attr(CP_DIR) | A_BOLD;
+        } else if (e->type == ENTRY_LINK) {
+            name_attr = cp_attr(CP_LINK);
+        }
+        if (name_attr) {
+            attron(name_attr);
         }
         snprintf(path, sizeof(path), "%s%s", e->name, e->type == ENTRY_DIR ? "/" : "");
         draw_text(stdscr, y, name_x, path, COLS - name_x - 1);
-        attroff(A_BOLD);
+        if (name_attr) {
+            attroff(name_attr);
+        }
         if (i == ui->sel) {
-            mvchgat(y, 0, -1, A_REVERSE | (is_dir ? A_BOLD : 0), 0, NULL);
+            short sel_pair = is_marked ? cp_id(CP_MARK)
+                                       : is_dir ? cp_id(CP_DIR)
+                                                : e->type == ENTRY_LINK ? cp_id(CP_LINK) : 0;
+            mvchgat(y, 0, -1, A_REVERSE | ((is_dir || is_marked) ? A_BOLD : 0), sel_pair, NULL);
         }
     }
 
     /* Status line: transient notice, directory error, or key hints. */
     const struct file_list *fl = ui->view == VIEW_DIR ? ui->files[ui->cur] : NULL;
+    enum color_id status_col = CP_HEADER;
     if (ui->notice[0] != '\0') {
         snprintf(buf, sizeof(buf), "%s", ui->notice);
+        status_col = CP_NOTICE;
     } else if (ui->view == VIEW_MARKED) {
         snprintf(buf, sizeof(buf),
                  " D/Ctrl-R delete marked  Space unmark  C clear  Enter go to folder  "
                  "M/Left back  ? help  q quit");
+        status_col = CP_HEADER_DANGER;
     } else if (ui->view == VIEW_TOP) {
         if (ui->allow_delete) {
             snprintf(buf, sizeof(buf),
@@ -972,8 +1142,10 @@ static void draw(struct tui *ui) {
         }
     } else if (fl && fl->error) {
         snprintf(buf, sizeof(buf), " Could not list the files here: %s", strerror(fl->error));
+        status_col = CP_NOTICE;
     } else if (fl && fl->unreadable) {
         snprintf(buf, sizeof(buf), " %" PRIu64 " entries here could not be read", fl->unreadable);
+        status_col = CP_NOTICE;
     } else if (ui->allow_delete && ui->nmarks > 0) {
         snprintf(buf, sizeof(buf),
                  " Enter open  Left back  Space mark  M review marked (%zu)  "
@@ -992,16 +1164,17 @@ static void draw(struct tui *ui) {
                      : " Enter open  Left back  r rescan  a size  s/n/c sort  "
                        "L largest  i info  ? help  q quit");
     }
-    attron(A_REVERSE);
+    attr_t status_attr = bar_band_attr(status_col);
+    attron(status_attr);
     mvhline(LINES - 1, 0, ' ', COLS);
     draw_text(stdscr, LINES - 1, 0, buf, COLS);
-    attroff(A_REVERSE);
+    attroff(status_attr);
     refresh();
 }
 
 /* Show lines in a box in the middle of the screen until a key is pressed.
  * Line tail_line (or -1 for none) keeps its end when it is too long. */
-static void popup(const char *title, const char **lines, int nlines, int tail_line) {
+static void popup(const char *title, const char **lines, int nlines, int tail_line, bool danger) {
     int width = (int)strlen(title) + 6;
     for (int i = 0; i < nlines; i++) {
         int len = (int)strlen(lines[i]);
@@ -1023,12 +1196,23 @@ static void popup(const char *title, const char **lines, int nlines, int tail_li
     if (!win) {
         return;
     }
+    attr_t border_attr = cp_attr(danger ? CP_MARK : CP_DIR) | (danger ? A_BOLD : 0);
+    if (border_attr) {
+        wattron(win, border_attr);
+    }
     box(win, 0, 0);
+    wattron(win, A_BOLD);
     mvwprintw(win, 0, 2, " %s ", title);
+    wattroff(win, A_BOLD);
+    if (border_attr) {
+        wattroff(win, border_attr);
+    }
     for (int i = 0; i < nlines && i < height - 4; i++) {
         draw_text_ex(win, i + 2, 2, lines[i], width - 4, i == tail_line);
     }
+    wattron(win, A_DIM);
     mvwprintw(win, height - 1, width - 22 > 2 ? width - 22 : 2, " press any key ");
+    wattroff(win, A_DIM);
     wrefresh(win);
     wgetch(win);
     delwin(win);
@@ -1040,7 +1224,8 @@ static void popup(const char *title, const char **lines, int nlines, int tail_li
  * Lines starting at tail_from (or -1 for none) keep their trailing characters
  * if truncated. */
 static bool confirm_typed_yes(const char *title, const char **lines, int nlines,
-                              int bold_lines, int tail_from, const char *prompt_prefix) {
+                              int bold_lines, int tail_from, const char *prompt_prefix,
+                              bool danger) {
     int width = (int)strlen(title) + 6;
     int plen = (int)strlen(prompt_prefix) + 12;
     if (plen > width) width = plen;
@@ -1071,25 +1256,34 @@ static bool confirm_typed_yes(const char *title, const char **lines, int nlines,
     bool confirmed = false;
     curs_set(1);
 
+    attr_t border_attr = cp_attr(danger ? CP_MARK : CP_WARN) | A_BOLD;
     for (;;) {
         werase(win);
+        wattron(win, border_attr);
         box(win, 0, 0);
         mvwprintw(win, 0, 2, " %s ", title);
+        wattroff(win, border_attr);
         int y = 2;
         for (int i = 0; i < nlines && y < height - 3; i++) {
+            attr_t lattr = 0;
             if (i < bold_lines) {
-                wattron(win, A_BOLD);
+                lattr = A_BOLD | (danger ? cp_attr(i == 0 ? CP_MARK : CP_WARN) : cp_attr(CP_WARN));
+            }
+            if (lattr) {
+                wattron(win, lattr);
             }
             bool keep_tail = (tail_from >= 0 && i >= tail_from);
             draw_text_ex(win, y++, 2, lines[i], width - 4, keep_tail);
-            if (i < bold_lines) {
-                wattroff(win, A_BOLD);
+            if (lattr) {
+                wattroff(win, lattr);
             }
         }
         int prompt_y = height - 2;
         char prompt_full[160];
         snprintf(prompt_full, sizeof(prompt_full), "%s%s", prompt_prefix, input);
+        wattron(win, A_BOLD);
         draw_text(win, prompt_y, 2, prompt_full, width - 4);
+        wattroff(win, A_BOLD);
         wrefresh(win);
 
         int ch = wgetch(win);
@@ -1127,7 +1321,7 @@ static bool confirm_enable_delete(void) {
     };
     return confirm_typed_yes("ENABLE DELETION MODE", lines,
                              (int)(sizeof(lines) / sizeof(lines[0])), 1, -1,
-                             "Type 'yes' and press Enter to unlock (Esc to cancel): ");
+                             "Type 'yes' and press Enter to unlock (Esc to cancel): ", false);
 }
 
 /* Modal confirmation dialog that requires typing 'yes' + Enter to proceed.
@@ -1180,7 +1374,7 @@ static bool confirm_delete(const struct tui *ui) {
     }
 
     return confirm_typed_yes("CONFIRM PERMANENT DELETION", lines, n, 2, tail_from,
-                             "Type 'yes' and press Enter to delete (Esc to cancel): ");
+                             "Type 'yes' and press Enter to delete (Esc to cancel): ", true);
 }
 
 /* Mark `node` and all of its descendants deleted in ui->t, freeing their cached
@@ -1275,6 +1469,9 @@ static void draw_rescan_progress(uint64_t processed, void *user_data) {
 
     int max_w = COLS > 1 ? COLS - 1 : 0;
     int plen = (int)strlen(prefix);
+    attr_t bar_attr = bar_band_attr(CP_NOTICE);
+    attron(bar_attr);
+    mvhline(LINES - 1, 0, ' ', COLS);
     move(LINES - 1, 0);
     if (plen >= max_w) {
         addnstr(prefix, max_w);
@@ -1291,7 +1488,7 @@ static void draw_rescan_progress(uint64_t processed, void *user_data) {
             addnstr(p->label, avail);
         }
     }
-    clrtoeol();
+    attroff(bar_attr);
     refresh();
 }
 
@@ -1527,6 +1724,9 @@ static void draw_delete_progress(uint64_t cur_removed, uint64_t cur_failed, void
 
     int max_w = COLS > 1 ? COLS - 1 : 0;
     int plen = (int)strlen(prefix);
+    attr_t bar_attr = bar_band_attr(CP_HEADER_DANGER);
+    attron(bar_attr);
+    mvhline(LINES - 1, 0, ' ', COLS);
     move(LINES - 1, 0);
     if (plen >= max_w) {
         addnstr(prefix, max_w);
@@ -1543,7 +1743,7 @@ static void draw_delete_progress(uint64_t cur_removed, uint64_t cur_failed, void
             addnstr(p->rel_path, avail);
         }
     }
-    clrtoeol();
+    attroff(bar_attr);
     refresh();
 }
 
@@ -1669,7 +1869,7 @@ static void execute_marked_deletions(struct tui *ui) {
             "",
             "Failed items remain marked for review.",
         };
-        popup("Delete finished with errors", lines, 5, -1);
+        popup("Delete finished with errors", lines, 5, -1, true);
         snprintf(ui->notice, sizeof(ui->notice),
                  " Deleted %" PRIu64 " entries; %" PRIu64 " failed (%s)",
                  total_removed_entries, total_failed_entries, strerror(first_errno));
@@ -1737,7 +1937,7 @@ static void show_info(const struct tui *ui, const struct entry *e) {
         lines[n++] = l_other;
         lines[n++] = l_denied;
     }
-    popup("Info", lines, n, 0);
+    popup("Info", lines, n, 0, false);
 }
 
 static void show_help(bool allow_delete) {
@@ -1783,9 +1983,9 @@ static void show_help(bool allow_delete) {
         "! marks directories with unreadable entries. @ marks symlinks.",
     };
     if (allow_delete) {
-        popup("Help", rw_lines, (int)(sizeof(rw_lines) / sizeof(rw_lines[0])), -1);
+        popup("Help", rw_lines, (int)(sizeof(rw_lines) / sizeof(rw_lines[0])), -1, false);
     } else {
-        popup("Help", ro_lines, (int)(sizeof(ro_lines) / sizeof(ro_lines[0])), -1);
+        popup("Help", ro_lines, (int)(sizeof(ro_lines) / sizeof(ro_lines[0])), -1, false);
     }
 }
 
@@ -1830,6 +2030,7 @@ bool run_tui(struct dir_tree *t, struct top_files *top, int flags_statx, int nth
     keypad(stdscr, TRUE);
     set_escdelay(25);
     curs_set(0);
+    init_tui_colors();
 
     open_node(&ui, 0, SIZE_MAX);
     for (bool quit = false; !quit;) {
