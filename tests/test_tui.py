@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 
 import pytest
@@ -262,5 +263,40 @@ def test_tui_rescan_clears_marks_inside_rescanned_dir_only(fue: FueEnv) -> None:
         screen = pty.wait_for("cleared 1 mark(s)")
         assert "[marked: 1" in screen
 
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+
+def _has_ansi_color_sgr(raw: str) -> bool:
+    """Return True if raw PTY output contains any ANSI foreground/background color SGR code."""
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", raw):
+        params = [int(p) for p in match.group(1).split(";") if p.isdigit()]
+        if any(30 <= p <= 38 or 40 <= p <= 48 or 90 <= p <= 97 or 100 <= p <= 107 for p in params):
+            return True
+    return False
+
+
+def test_tui_emits_colors_on_color_terminal_and_respects_no_color(fue: FueEnv) -> None:
+    write_file(fue.root / "big_dir" / "huge.bin", 65536)
+    write_file(fue.root / "small.txt", 1024)
+    (fue.root / "link_a").symlink_to("small.txt")
+
+    with fue.pty(
+        ["--no-cache", "--tui", str(fue.root)],
+        extra_env={"TERM": "xterm-256color"},
+    ) as pty:
+        screen = pty.wait_for("Enter open")
+        assert "big_dir/" in screen
+        assert _has_ansi_color_sgr(pty.raw)
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+    with fue.pty(
+        ["--no-cache", "--tui", str(fue.root)],
+        extra_env={"TERM": "xterm-256color", "NO_COLOR": "1"},
+    ) as pty:
+        screen = pty.wait_for("Enter open")
+        assert "big_dir/" in screen
+        assert not _has_ansi_color_sgr(pty.raw)
         pty.send(b"q")
         assert pty.wait_exit() == 0
