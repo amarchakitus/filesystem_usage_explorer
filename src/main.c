@@ -383,8 +383,8 @@ static bool batch_stack_pop(struct batch_stack *bs, struct stat_batch *out) {
 
 /* Append a node storing `name` inside the contiguous `t->names` string arena.
  * Returns its index, or SIZE_MAX on allocation failure. */
-static size_t dir_tree_add(struct dir_tree *t, const char *name, size_t parent, int depth,
-                           const struct stats *s) {
+size_t dir_tree_add(struct dir_tree *t, const char *name, size_t parent, int depth,
+                    const struct stats *s) {
     struct dir_node *nodes = grow_array(t->nodes, &t->cap, t->count, sizeof(*nodes));
     if (!nodes) {
         return SIZE_MAX;
@@ -449,7 +449,7 @@ void dir_tree_path(const struct dir_tree *t, size_t i, char *buf, size_t size) {
     snprintf(buf, size, "%s", tmp + pos);
 }
 
-static void dir_tree_free(struct dir_tree *t) {
+void dir_tree_free(struct dir_tree *t) {
     free(t->nodes);
     free(t->names);
     *t = (struct dir_tree){0};
@@ -573,6 +573,53 @@ void top_files_sort(struct top_files *t) {
     }
 }
 
+/* Merge src into already-sorted dst, keeping up to dst->cap largest entries
+ * sorted descending.  Takes ownership of src's entries and leaves src empty. */
+void top_files_merge_sorted(struct top_files *dst, struct top_files *src) {
+    if (!dst || !src || src->count == 0) {
+        return;
+    }
+    if (dst->cap == 0) {
+        top_files_free(src);
+        return;
+    }
+    size_t combined = dst->count + src->count;
+    struct big_file *all = malloc(combined * sizeof(*all));
+    if (!all) {
+        top_files_free(src);
+        return;
+    }
+    if (dst->count > 0) {
+        memcpy(all, dst->items, dst->count * sizeof(*all));
+    }
+    memcpy(all + dst->count, src->items, src->count * sizeof(*all));
+    free(src->items);
+    src->items = NULL;
+    src->count = 0;
+
+    if (combined > 1) {
+        qsort(all, combined, sizeof(*all), cmp_big_desc);
+    }
+    size_t keep = combined < dst->cap ? combined : dst->cap;
+    for (size_t i = keep; i < combined; i++) {
+        free(all[i].path);
+    }
+    if (!dst->items) {
+        dst->items = calloc(dst->cap, sizeof(*dst->items));
+        if (!dst->items) {
+            for (size_t i = 0; i < keep; i++) {
+                free(all[i].path);
+            }
+            free(all);
+            dst->count = 0;
+            return;
+        }
+    }
+    memcpy(dst->items, all, keep * sizeof(*all));
+    dst->count = keep;
+    free(all);
+}
+
 void top_files_free(struct top_files *t) {
     for (size_t i = 0; i < t->count; i++) {
         free(t->items[i].path);
@@ -616,12 +663,17 @@ struct work_queue {
     size_t waiters;                 /* workers currently sleeping on cond */
     pthread_mutex_t lock;
     pthread_cond_t cond;
+    pthread_cond_t done_cond;
+    bool done_cond_monotonic;
+    bool done;
     pthread_mutex_t progress_lock;
     int64_t last_progress_ns;       /* monotonic ns of last progress redraw */
-    atomic_uint_fast64_t processed; /* global entry count, for --progress only */
+    atomic_uint_fast64_t processed; /* global entry count, for --progress / TUI rescan */
     int nthreads;
     int flags_statx;
     bool show_progress;
+    bool track_progress;            /* track processed count without printing to stderr */
+    bool quiet;                     /* suppress stderr diagnostics (e.g. during TUI rescan) */
     int max_depth;
     struct top_files top;           /* merged largest files (cap 0 = off), guarded by lock */
     bool count_only;                /* classify by d_type, no statx() per entry */
@@ -637,12 +689,12 @@ static int64_t monotonic_ns(void) {
  * most once every PROGRESS_INTERVAL_NS (always drawing on the first flush that
  * reaches PROGRESS_BATCH entries so short scans still show progress). */
 static void progress_flush(struct work_queue *q, uint64_t *local) {
-    if (!q->show_progress || *local == 0) {
+    if ((!q->show_progress && !q->track_progress) || *local == 0) {
         return;
     }
     uint64_t n = atomic_fetch_add_explicit(&q->processed, *local, memory_order_relaxed) + *local;
     *local = 0;
-    if (n < PROGRESS_BATCH) {
+    if (!q->show_progress || n < PROGRESS_BATCH) {
         return;
     }
     if (pthread_mutex_trylock(&q->progress_lock) != 0) {
@@ -660,7 +712,7 @@ static void progress_flush(struct work_queue *q, uint64_t *local) {
 }
 
 static inline void progress_tick(struct work_queue *q, uint64_t *local) {
-    if (q->show_progress && ++(*local) >= PROGRESS_BATCH) {
+    if ((q->show_progress || q->track_progress) && ++(*local) >= PROGRESS_BATCH) {
         progress_flush(q, local);
     }
 }
@@ -681,14 +733,19 @@ static void visit_subdir(struct work_queue *q, const struct dir_item *dir, const
     size_t nlen = strlen(name);
     size_t total_len = dlen + (slash ? 0 : 1) + nlen;
     if (total_len >= PATH_MAX) {
-        fprintf(stderr, "Warning: Path too long, skipping subdirectory: %s/%s\n", dir->path, name);
+        if (!q->quiet) {
+            fprintf(stderr, "Warning: Path too long, skipping subdirectory: %s/%s\n", dir->path,
+                    name);
+        }
         stats_add(s, &self);
         return;
     }
 
     char *subpath = malloc(total_len + 1);
     if (!subpath) {
-        fprintf(stderr, "Memory allocation error\n");
+        if (!q->quiet) {
+            fprintf(stderr, "Memory allocation error\n");
+        }
         stats_add(s, &self);
         return;
     }
@@ -711,7 +768,9 @@ static void visit_subdir(struct work_queue *q, const struct dir_item *dir, const
         sub.self = (struct stats){0};
     }
     if (!pending_list_push(found, sub)) {
-        fprintf(stderr, "Memory allocation error\n");
+        if (!q->quiet) {
+            fprintf(stderr, "Memory allocation error\n");
+        }
         free(subpath);
         if (sub.depth <= q->max_depth) {
             stats_add(s, &self);
@@ -729,7 +788,7 @@ static void account_nondir_statx(struct work_queue *q, int dfd, const char *dir_
               STATX_TYPE | STATX_SIZE | STATX_BLOCKS, &stx) != 0) {
         if (errno == EACCES) {
             s->perm_denied_count++;
-        } else if (errno != ENOENT) {
+        } else if (errno != ENOENT && !q->quiet) {
             fprintf(stderr, "Error querying %s/%s: %s\n", dir_path, name, strerror(errno));
         }
         return;
@@ -772,7 +831,7 @@ static void process_stat_batch(struct work_queue *q, const struct stat_batch *b,
     if (dfd < 0) {
         if (errno == EACCES) {
             s->perm_denied_count++;
-        } else if (errno != ENOENT) {
+        } else if (errno != ENOENT && !q->quiet) {
             fprintf(stderr, "Error opening directory %s: %s\n", b->dir_path, strerror(errno));
         }
         return;
@@ -830,7 +889,7 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, cha
     if (dfd < 0) {
         if (errno == EACCES) {
             s->perm_denied_count++;
-        } else {
+        } else if (!q->quiet) {
             fprintf(stderr, "Error opening directory %s: %s\n", dir->path, strerror(errno));
         }
         return;
@@ -846,7 +905,7 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, cha
         if (nread < 0) {
             if (errno == EACCES) {
                 s->perm_denied_count++;
-            } else {
+            } else if (!q->quiet) {
                 fprintf(stderr, "Error reading directory %s: %s\n", dir->path, strerror(errno));
             }
             break;
@@ -905,7 +964,7 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, cha
                       STATX_TYPE | STATX_SIZE | STATX_BLOCKS, &stx) != 0) {
                 if (errno == EACCES) {
                     s->perm_denied_count++;
-                } else {
+                } else if (!q->quiet) {
                     fprintf(stderr, "Error querying %s/%s: %s\n", dir->path, name, strerror(errno));
                 }
                 continue;
@@ -950,12 +1009,18 @@ static void scan_directory(struct work_queue *q, const struct dir_item *dir, cha
 
 /* Wake idle workers without causing a thundering herd when only 1 item arrived. */
 static void wake_waiters_locked(struct work_queue *q, size_t new_work) {
+    if (q->active == 0 && q->stack.count == 0 && q->batches.count == 0) {
+        q->done = true;
+        if (q->waiters > 0) {
+            pthread_cond_broadcast(&q->cond);
+        }
+        pthread_cond_broadcast(&q->done_cond);
+        return;
+    }
     if (q->waiters == 0) {
         return;
     }
-    if (q->active == 0 && q->stack.count == 0 && q->batches.count == 0) {
-        pthread_cond_broadcast(&q->cond);
-    } else if (new_work == 1) {
+    if (new_work == 1) {
         pthread_cond_signal(&q->cond);
     } else if (new_work > 1) {
         pthread_cond_broadcast(&q->cond);
@@ -970,7 +1035,9 @@ static void *traverse_worker(void *arg) {
     struct top_files top = {.cap = q->top.cap};
     char *dir_buf = malloc(DIR_BUF_SIZE);
     if (!dir_buf) {
-        fprintf(stderr, "Memory allocation error\n");
+        if (!q->quiet) {
+            fprintf(stderr, "Memory allocation error\n");
+        }
         return NULL;
     }
 
@@ -994,6 +1061,8 @@ static void *traverse_worker(void *arg) {
             pthread_mutex_unlock(&q->lock);
         } else {
             /* Nothing queued and nobody left to queue more: we are done. */
+            q->done = true;
+            pthread_cond_broadcast(&q->done_cond);
             pthread_mutex_unlock(&q->lock);
             break;
         }
@@ -1027,13 +1096,17 @@ static void *traverse_worker(void *arg) {
                 if (node != SIZE_MAX) {
                     sub_node = node;
                 } else {
-                    fprintf(stderr, "Memory allocation error\n");
+                    if (!q->quiet) {
+                        fprintf(stderr, "Memory allocation error\n");
+                    }
                     stats_add(&s, &p->self);
                 }
             }
             struct dir_item item = {.path = p->path, .node = sub_node, .depth = p->depth};
             if (!dir_stack_push(&q->stack, item)) {
-                fprintf(stderr, "Memory allocation error\n");
+                if (!q->quiet) {
+                    fprintf(stderr, "Memory allocation error\n");
+                }
                 free(p->path);
             } else {
                 new_work++;
@@ -1055,16 +1128,26 @@ static void *traverse_worker(void *arg) {
 }
 
 /* Parallel iterative traversal of the directory root_path, whose own inode is
- * already counted in s.  nthreads workers (the calling thread is one of them)
- * share queues of pending directories and flat-directory stat batches. */
-bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show_progress,
-              int nthreads, int max_depth, struct dir_tree *tree, size_t top_n, struct top_files *top,
-              bool count_only) {
+ * already counted in s.  When progress_cb is non-NULL, nthreads worker threads
+ * perform the scan while the calling thread wakes every 100 ms to invoke
+ * progress_cb (keeping ncurses strictly single-threaded). */
+static bool traverse_ex(const char *root_path, struct stats *s, int flags_statx, bool show_progress,
+                        bool quiet, int nthreads, int max_depth, struct dir_tree *tree,
+                        size_t top_n, struct top_files *top, bool count_only,
+                        scan_progress_fn progress_cb, void *progress_ctx) {
+    if (nthreads < 1) {
+        nthreads = 1;
+    } else if (nthreads > MAX_THREADS) {
+        nthreads = MAX_THREADS;
+    }
+
     struct work_queue q = {0};
     q.nthreads = nthreads;
     q.count_only = count_only;
     q.flags_statx = flags_statx;
-    q.show_progress = show_progress;
+    q.show_progress = show_progress && !quiet;
+    q.track_progress = (progress_cb != NULL);
+    q.quiet = quiet;
     q.max_depth = max_depth;
     q.top.cap = top_n;
 
@@ -1074,7 +1157,9 @@ bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show
     struct dir_item root = {strdup(root_path), 0, 0};
     if (!tids || !root.path || dir_tree_add(&q.tree, root_path, 0, 0, &empty) == SIZE_MAX ||
         !dir_stack_push(&q.stack, root)) {
-        fprintf(stderr, "Memory allocation error\n");
+        if (!quiet) {
+            fprintf(stderr, "Memory allocation error\n");
+        }
         free(tids);
         free(root.path);
         free(q.stack.items);
@@ -1083,22 +1168,67 @@ bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show
     }
     pthread_mutex_init(&q.lock, NULL);
     pthread_cond_init(&q.cond, NULL);
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0) {
+        q.done_cond_monotonic = true;
+    }
+    pthread_cond_init(&q.done_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
     pthread_mutex_init(&q.progress_lock, NULL);
     atomic_init(&q.processed, s->total_processed);
 
-    /* Worker 0 runs on this thread; failing to spawn extras only costs speed. */
-    int started = 1;
-    for (; started < nthreads; started++) {
-        int err = pthread_create(&tids[started], NULL, traverse_worker, &q);
-        if (err != 0) {
-            fprintf(stderr, "Warning: Could only start %d of %d threads: %s\n",
-                    started, nthreads, strerror(err));
-            break;
+    if (progress_cb != NULL) {
+        int spawned = 0;
+        for (int i = 0; i < nthreads; i++) {
+            if (pthread_create(&tids[spawned], NULL, traverse_worker, &q) == 0) {
+                spawned++;
+            }
         }
-    }
-    traverse_worker(&q);
-    for (int i = 1; i < started; i++) {
-        pthread_join(tids[i], NULL);
+        if (spawned > 0) {
+            pthread_mutex_lock(&q.lock);
+            while (!q.done) {
+                struct timespec ts;
+                clock_gettime(q.done_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+                ts.tv_nsec += PROGRESS_INTERVAL_NS;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_cond_timedwait(&q.done_cond, &q.lock, &ts);
+                bool finished = q.done;
+                pthread_mutex_unlock(&q.lock);
+                if (!finished) {
+                    progress_cb(atomic_load_explicit(&q.processed, memory_order_relaxed),
+                                progress_ctx);
+                }
+                pthread_mutex_lock(&q.lock);
+            }
+            pthread_mutex_unlock(&q.lock);
+
+            for (int i = 0; i < spawned; i++) {
+                pthread_join(tids[i], NULL);
+            }
+        } else {
+            traverse_worker(&q);
+        }
+    } else {
+        /* Worker 0 runs on this thread; failing to spawn extras only costs speed. */
+        int started = 1;
+        for (; started < nthreads; started++) {
+            int err = pthread_create(&tids[started], NULL, traverse_worker, &q);
+            if (err != 0) {
+                if (!quiet) {
+                    fprintf(stderr, "Warning: Could only start %d of %d threads: %s\n",
+                            started, nthreads, strerror(err));
+                }
+                break;
+            }
+        }
+        traverse_worker(&q);
+        for (int i = 1; i < started; i++) {
+            pthread_join(tids[i], NULL);
+        }
     }
 
     /* Roll every node up into its parent.  A node is always added after its
@@ -1116,8 +1246,50 @@ bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show
     free(q.batches.items);
     free(tids);
     pthread_mutex_destroy(&q.progress_lock);
+    pthread_cond_destroy(&q.done_cond);
     pthread_cond_destroy(&q.cond);
     pthread_mutex_destroy(&q.lock);
+    return true;
+}
+
+bool traverse(const char *root_path, struct stats *s, int flags_statx, bool show_progress,
+              int nthreads, int max_depth, struct dir_tree *tree, size_t top_n, struct top_files *top,
+              bool count_only) {
+    return traverse_ex(root_path, s, flags_statx, show_progress, false, nthreads, max_depth, tree,
+                       top_n, top, count_only, NULL, NULL);
+}
+
+bool rescan_directory_parallel(const char *path, int flags_statx, int nthreads, bool count_only,
+                               size_t top_n, scan_progress_fn progress_cb, void *progress_ctx,
+                               struct dir_tree *tree, struct top_files *top, int *err_out) {
+    if (err_out) *err_out = 0;
+    *tree = (struct dir_tree){0};
+    *top = (struct top_files){0};
+
+    struct statx stx;
+    if (statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | flags_statx,
+              STATX_TYPE | STATX_SIZE | STATX_BLOCKS, &stx) != 0) {
+        if (err_out) *err_out = errno;
+        return false;
+    }
+    if (!S_ISDIR(stx.stx_mode)) {
+        if (err_out) *err_out = ENOTDIR;
+        return false;
+    }
+
+    struct stats s = {0};
+    s.dir_count = 1;
+    s.total_processed = 1;
+    if (!count_only) {
+        s.total_size = stx.stx_size;
+        s.total_blocks = stx.stx_blocks;
+    }
+
+    if (!traverse_ex(path, &s, flags_statx, false, true, nthreads, MAX_DEPTH, tree,
+                     count_only ? 0 : top_n, top, count_only, progress_cb, progress_ctx)) {
+        if (err_out) *err_out = ENOMEM;
+        return false;
+    }
     return true;
 }
 

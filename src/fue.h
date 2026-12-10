@@ -56,7 +56,10 @@ struct dir_index {
 void format_size(uint64_t bytes, char *buf, size_t buf_size);
 void format_commas(uint64_t val, char *buf, size_t buf_size);
 
+size_t dir_tree_add(struct dir_tree *t, const char *name, size_t parent, int depth,
+                    const struct stats *s);
 void dir_tree_path(const struct dir_tree *t, size_t i, char *buf, size_t size);
+void dir_tree_free(struct dir_tree *t);
 bool dir_index_build(const struct dir_tree *t, struct dir_index *ix);
 void dir_index_free(struct dir_index *ix);
 
@@ -78,7 +81,20 @@ struct top_files {
 };
 
 void top_files_sort(struct top_files *t);
+void top_files_merge_sorted(struct top_files *dst, struct top_files *src);
 void top_files_free(struct top_files *t);
+
+/* Optional progress callback invoked strictly on the calling thread while
+ * rescan_directory_parallel() is running. */
+typedef void (*scan_progress_fn)(uint64_t processed_entries, void *user_data);
+
+/* Rescan an existing directory path in parallel, populating *tree and *top
+ * (including the directory's own inode in tree->nodes[0].s).  Returns true on
+ * success, or false with *err_out set to errno (e.g. ENOENT / ENOTDIR). */
+bool rescan_directory_parallel(const char *path, int flags_statx, int nthreads,
+                               bool count_only, size_t top_n,
+                               scan_progress_fn progress_cb, void *progress_ctx,
+                               struct dir_tree *tree, struct top_files *top, int *err_out);
 
 /* Result of a safe deletion under the scan root (delete.c). */
 struct delete_result {
