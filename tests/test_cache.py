@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import stat
+from pathlib import Path
 
 from tests.conftest import FueEnv
 from tests.helpers import parse_csv_rows, split_csv_sections, write_file
@@ -250,3 +252,121 @@ def test_tui_uses_full_tree_cache_and_updates_cached_tree_after_delete(
     rows_after = parse_csv_rows(d1_after.stdout)
     assert len(rows_after) == 2
     assert os.path.basename(rows_after[1]["path"]) == "keep_dir"
+
+
+def test_cache_dir_resolution_order_and_home_default(fue: FueEnv, tmp_path: Path) -> None:
+    write_file(fue.root / "sample.bin", 8192)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    xdg_dir = tmp_path / "xdg"
+    custom_dir = tmp_path / "custom_cache"
+    fallback_tmp = tmp_path / "fallback_tmp"
+    fallback_tmp.mkdir()
+
+    # 1. Default: $HOME/.cache/fue is auto-created with 0700 perms and used when
+    #    FUE_CACHE_DIR and XDG_CACHE_HOME are unset/empty.
+    res_home = fue.run(
+        ["--csv", str(fue.root)],
+        extra_env={
+            "FUE_CACHE_DIR": "",
+            "XDG_CACHE_HOME": "",
+            "HOME": str(fake_home),
+            "TMPDIR": str(fallback_tmp),
+        },
+    )
+    assert res_home.returncode == 0, res_home.stderr
+    home_cache = fake_home / ".cache" / "fue"
+    assert home_cache.is_dir()
+    assert stat.S_IMODE(home_cache.stat().st_mode) == 0o700
+    assert len(list(home_cache.glob("fue_cache_*.bin"))) == 1
+    assert list(home_cache.glob("*.tmp")) == []
+
+    # Second run from a different working dir (e.g. another login node sharing $HOME) hits cache.
+    res_home2 = fue.run(
+        ["--csv", str(fue.root)],
+        extra_env={
+            "FUE_CACHE_DIR": "",
+            "XDG_CACHE_HOME": "",
+            "HOME": str(fake_home),
+            "TMPDIR": str(fallback_tmp),
+        },
+    )
+    assert res_home2.returncode == 0, res_home2.stderr
+    assert "Cache hit." in res_home2.stderr
+
+    # 2. $XDG_CACHE_HOME/fue takes precedence over $HOME/.cache/fue.
+    res_xdg = fue.run(
+        ["--csv", str(fue.root)],
+        extra_env={
+            "FUE_CACHE_DIR": "",
+            "XDG_CACHE_HOME": str(xdg_dir),
+            "HOME": str(fake_home),
+            "TMPDIR": str(fallback_tmp),
+        },
+    )
+    assert res_xdg.returncode == 0, res_xdg.stderr
+    assert "Cache hit." not in res_xdg.stderr
+    assert len(list((xdg_dir / "fue").glob("fue_cache_*.bin"))) == 1
+
+    # 3. $FUE_CACHE_DIR takes highest precedence over $XDG_CACHE_HOME and $HOME.
+    res_custom = fue.run(
+        ["--csv", str(fue.root)],
+        extra_env={
+            "FUE_CACHE_DIR": str(custom_dir),
+            "XDG_CACHE_HOME": str(xdg_dir),
+            "HOME": str(fake_home),
+            "TMPDIR": str(fallback_tmp),
+        },
+    )
+    assert res_custom.returncode == 0, res_custom.stderr
+    assert "Cache hit." not in res_custom.stderr
+    assert len(list(custom_dir.glob("fue_cache_*.bin"))) == 1
+
+    # 4. Fallback to $TMPDIR when FUE_CACHE_DIR, XDG_CACHE_HOME, and HOME are all empty.
+    res_tmp = fue.run(
+        ["--csv", str(fue.root)],
+        extra_env={
+            "FUE_CACHE_DIR": "",
+            "XDG_CACHE_HOME": "",
+            "HOME": "",
+            "TMPDIR": str(fallback_tmp),
+        },
+    )
+    assert res_tmp.returncode == 0, res_tmp.stderr
+    assert len(list(fallback_tmp.glob("fue_cache_*.bin"))) == 1
+
+
+def test_concurrent_cache_writers_and_readers_never_corrupt(fue: FueEnv) -> None:
+    """Atomic temp+rename writes keep shared cache valid under parallel writers and readers."""
+    for d in range(8):
+        for f in range(5):
+            write_file(fue.root / f"dir_{d}" / f"f_{f}.bin", 4096)
+
+    # Seed once so readers immediately exercise concurrent read-vs-replace.
+    seed = fue.run(["--depth", "2", "--csv", str(fue.root)])
+    assert seed.returncode == 0, seed.stderr
+
+    def worker(i: int) -> tuple[int, str, list[dict[str, str]]]:
+        args = ["--depth", "2", "--csv", str(fue.root)]
+        if i % 2 == 0:
+            args.insert(0, "--no-cache")  # concurrent writer
+        res = fue.run(args)
+        return res.returncode, res.stderr, parse_csv_rows(res.stdout)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(16)))
+
+    for rc, stderr, rows in results:
+        assert rc == 0, stderr
+        assert "Warning: Failed to successfully write cache" not in stderr
+        assert len(rows) == 9  # root + 8 subdirs
+        assert int(rows[0]["reg_files"]) == 40
+
+    # No stray temp files left behind, and cache remains readable afterwards.
+    assert list(fue.cache_dir.glob("*.tmp")) == []
+    assert list(fue.cache_dir.glob(".*.tmp")) == []
+    final = fue.run(["--depth", "2", "--csv", str(fue.root)])
+    assert final.returncode == 0, final.stderr
+    assert "Cache hit." in final.stderr
+    assert int(parse_csv_rows(final.stdout)[0]["reg_files"]) == 40

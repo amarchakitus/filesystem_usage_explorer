@@ -34,9 +34,10 @@ def run_fue(
     extra_env: dict[str, str] | None = None,
     timeout: float = 15.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run `fue` with an isolated TMPDIR so cache files never leak across tests."""
+    """Run `fue` with an isolated cache dir so cache files never leak across tests."""
     env = os.environ.copy()
     env["TMPDIR"] = str(tmpdir)
+    env["FUE_CACHE_DIR"] = str(tmpdir)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -295,6 +296,7 @@ class PtySession:
         env = os.environ.copy()
         env.pop("NO_COLOR", None)
         env["TMPDIR"] = str(self.tmpdir)
+        env["FUE_CACHE_DIR"] = str(self.tmpdir)
         env["TERM"] = "xterm"
         env["LC_ALL"] = "C.UTF-8"
         if self.extra_env:
