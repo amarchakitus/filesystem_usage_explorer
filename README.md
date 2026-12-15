@@ -346,13 +346,24 @@ On each run `fue` resolves the target to its canonical path (`realpath()`) and
 derives a cache filename from a 64-bit FNV-1a hash of that path:
 
 ```
-$TMPDIR/fue_cache_<16-hex-hash>.bin
+<cache-dir>/fue_cache_<16-hex-hash>.bin
 ```
 
-(`$TMPDIR` defaults to `/tmp`.) Cache files are written with `0600`
-permissions and opened with `O_NOFOLLOW` to avoid symlink attacks. The full
-canonical path is stored in the cache and re-compared on read, so hash
-collisions are harmless — a mismatch is simply treated as a cache miss.
+`<cache-dir>` is resolved in order:
+
+1. `$FUE_CACHE_DIR` (if set)
+2. `$XDG_CACHE_HOME/fue` (if set)
+3. `$HOME/.cache/fue` (default — automatically shared across login nodes on HPC
+   clusters with a shared home directory, created with `0700` permissions)
+4. `$TMPDIR` (or `/tmp`) fallback if none of the above is available/writable
+
+Cache files are written atomically to a unique per-host/per-PID hidden temporary
+file (`0600`, `O_EXCL | O_NOFOLLOW`) in the same directory and moved into place
+with `rename()` after verifying `close()`, so concurrent readers and writers
+across login nodes never observe truncated or corrupt cache files without
+requiring NFS/Lustre file locking. Cache reads also use `O_NOFOLLOW` and
+re-compare the full canonical path stored in the header, so hash collisions are
+harmless — a mismatch is simply treated as a cache miss.
 
 - A successful run writes the cache (storing totals, plus the directory tree
   when `--depth`/`--tui` is used and the largest-files list when `--top`/`--tui`
@@ -361,8 +372,8 @@ collisions are harmless — a mismatch is simply treated as a cache miss.
   count cover the current request, returning immediately and reporting the cache
   age.
 - `--no-cache` skips reading the cache but still refreshes it.
-- Deletions made inside `--tui --allow-delete` update the cached tree on exit
-  (or invalidate the cache if any deletion failed partially).
+- Deletions and `r`/`R` rescans made inside `--tui` update the cached tree on
+  exit (or invalidate the cache if a partial failure occurred).
 - `--count-only` neither reads nor writes the cache, since it has no sizes.
 
 Caches do not expire automatically; delete the `fue_cache_*.bin` files (or use
