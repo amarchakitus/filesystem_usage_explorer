@@ -1657,6 +1657,12 @@ static bool cache_load(const char *cache_filepath, const char *canonical_path, i
 static void cache_save(const char *cache_filepath, const char *canonical_path,
                        const struct stats *s, int max_depth, const struct dir_tree *tree,
                        size_t top_cap, const struct top_files *top) {
+    /* Never replace a symlink or non-regular file already at cache_filepath. */
+    struct stat existing;
+    if (lstat(cache_filepath, &existing) == 0 && !S_ISREG(existing.st_mode)) {
+        return;
+    }
+
     struct cache_dir_node *out_nodes = NULL;
     size_t out_node_count = 0;
     const char *names_ptr = NULL;
@@ -1746,7 +1752,49 @@ static void cache_save(const char *cache_filepath, const char *canonical_path,
     hdr.top_count = out_top_count;
     hdr.top_paths_len = top_paths_len;
 
-    int cache_fd = open(cache_filepath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    /* Write to a unique hidden temp file in the same directory and rename()
+     * atomically so concurrent readers/writers across shared-home login nodes
+     * never observe torn or truncated cache files without needing file locks. */
+    char host[64] = "host";
+    if (gethostname(host, sizeof(host)) != 0) {
+        snprintf(host, sizeof(host), "host");
+    }
+    host[sizeof(host) - 1] = '\0';
+    for (char *p = host; *p; p++) {
+        if (*p == '/' || *p == ' ' || *p == '\t') {
+            *p = '_';
+        }
+    }
+
+    const char *slash = strrchr(cache_filepath, '/');
+    size_t dir_len = slash ? (size_t)(slash - cache_filepath) : 0;
+    const char *base_name = slash ? slash + 1 : cache_filepath;
+
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t nonce =
+        ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ (uint64_t)(uintptr_t)&hdr;
+
+    char tmp_path[PATH_MAX];
+    int cache_fd = -1;
+    for (unsigned attempt = 0; attempt < 16; attempt++) {
+        int n;
+        if (slash) {
+            n = snprintf(tmp_path, sizeof(tmp_path), "%.*s/.%s.%.32s.%ld.%08x.tmp", (int)dir_len,
+                         cache_filepath, base_name, host, (long)getpid(),
+                         (unsigned)((nonce + attempt) & 0xffffffffu));
+        } else {
+            n = snprintf(tmp_path, sizeof(tmp_path), ".%s.%.32s.%ld.%08x.tmp", base_name, host,
+                         (long)getpid(), (unsigned)((nonce + attempt) & 0xffffffffu));
+        }
+        if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+            break;
+        }
+        cache_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (cache_fd >= 0 || errno != EEXIST) {
+            break;
+        }
+    }
     if (cache_fd >= 0) {
         bool ok = write_all(cache_fd, &hdr, sizeof(hdr));
         if (ok && out_node_count > 0) {
@@ -1757,16 +1805,94 @@ static void cache_save(const char *cache_filepath, const char *canonical_path,
             ok = write_all(cache_fd, out_top, out_top_count * sizeof(*out_top)) &&
                  write_all(cache_fd, top_paths, top_paths_len);
         }
-        close(cache_fd);
+        /* Check close() return value: NFS flushes dirty data on close() and
+         * reports quota/ENOSPC errors there. */
+        if (close(cache_fd) != 0) {
+            ok = false;
+        }
+        if (ok && rename(tmp_path, cache_filepath) != 0) {
+            ok = false;
+        }
         if (!ok) {
             fprintf(stderr, "Warning: Failed to successfully write cache to file.\n");
-            unlink(cache_filepath);
+            unlink(tmp_path);
         }
     }
 
     free(out_nodes);
     free(out_top);
     free(top_paths);
+}
+
+/* Create directory `path` and any missing parent components with mode `mode`.
+ * Returns true if `path` exists as a directory afterwards. */
+static bool ensure_dir_exists(const char *path, mode_t mode) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    char buf[PATH_MAX];
+    size_t len = strlen(path);
+    if (len >= sizeof(buf)) {
+        return false;
+    }
+    memcpy(buf, path, len + 1);
+    while (len > 1 && buf[len - 1] == '/') {
+        buf[--len] = '\0';
+    }
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+                return false;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+        return false;
+    }
+    return stat(buf, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Resolve the cache directory:
+ *   1. $FUE_CACHE_DIR (explicit override)
+ *   2. $XDG_CACHE_HOME/fue
+ *   3. $HOME/.cache/fue (shared across login nodes on HPC clusters)
+ *   4. $TMPDIR (or /tmp) fallback if none of the above is available/writable. */
+static void resolve_cache_dir(char *out, size_t out_size) {
+    const char *fue_cache = getenv("FUE_CACHE_DIR");
+    if (fue_cache && fue_cache[0] != '\0') {
+        if (snprintf(out, out_size, "%s", fue_cache) < (int)out_size &&
+            ensure_dir_exists(out, 0700)) {
+            return;
+        }
+    }
+
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] != '\0') {
+        if (snprintf(out, out_size, "%s/fue", xdg) < (int)out_size &&
+            ensure_dir_exists(out, 0700)) {
+            return;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        if (snprintf(out, out_size, "%s/.cache/fue", home) < (int)out_size &&
+            ensure_dir_exists(out, 0700)) {
+            return;
+        }
+    }
+
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || tmpdir[0] == '\0') {
+        tmpdir = "/tmp";
+    }
+    snprintf(out, out_size, "%s", tmpdir);
 }
 
 /* Parse an integer option argument.  Returns false unless it is an integer in
@@ -1918,13 +2044,15 @@ int main(int argc, char *argv[]) {
     }
 
     /* Cache path derivation */
-    const char *tmpdir = getenv("TMPDIR");
-    if (!tmpdir) {
-        tmpdir = "/tmp";
+    char cache_dir[PATH_MAX - 64];
+    resolve_cache_dir(cache_dir, sizeof(cache_dir));
+    size_t cdir_len = strlen(cache_dir);
+    while (cdir_len > 1 && cache_dir[cdir_len - 1] == '/') {
+        cache_dir[--cdir_len] = '\0';
     }
     uint64_t path_hash = fnv1a_64(canonical_path);
     char cache_filepath[PATH_MAX];
-    snprintf(cache_filepath, sizeof(cache_filepath), "%s/fue_cache_%016llx.bin", tmpdir,
+    snprintf(cache_filepath, sizeof(cache_filepath), "%s/fue_cache_%016llx.bin", cache_dir,
              (unsigned long long)path_hash);
 
     if (top_n < 0) {
