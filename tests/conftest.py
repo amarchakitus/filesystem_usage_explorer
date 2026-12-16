@@ -45,8 +45,11 @@ class FueEnv:
         rows: int = 24,
         cols: int = 100,
         extra_env: dict[str, str] | None = None,
+        cwd: str | Path | None = None,
     ) -> PtySession:
-        return PtySession(args, tmpdir=self.cache_dir, rows=rows, cols=cols, extra_env=extra_env)
+        return PtySession(
+            args, tmpdir=self.cache_dir, rows=rows, cols=cols, extra_env=extra_env, cwd=cwd
+        )
 
     def restore_permissions(self) -> None:
         for path, mode in reversed(self._chmod_restore):

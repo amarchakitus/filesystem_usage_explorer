@@ -135,6 +135,14 @@ def test_tui_without_interactive_terminal_is_rejected(fue: FueEnv) -> None:
     assert "interactive terminal" in res.stderr or "without --tui support" in res.stderr
 
 
+def test_tui_without_target_path_defaults_to_cwd(fue: FueEnv) -> None:
+    # Without a path, --tui defaults to "." rather than failing with missing path.
+    res = fue.run(["--tui"])
+    assert res.returncode != 0
+    assert "Missing target path" not in res.stderr
+    assert "interactive terminal" in res.stderr or "without --tui support" in res.stderr
+
+
 def test_allow_delete_without_tui_is_rejected(fue: FueEnv) -> None:
     res = fue.run(["--allow-delete", str(fue.root)])
     assert res.returncode != 0

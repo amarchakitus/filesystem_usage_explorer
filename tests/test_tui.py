@@ -27,6 +27,20 @@ def test_tui_renders_root_listing_and_quits_cleanly(fue: FueEnv) -> None:
         assert pty.wait_exit() == 0
 
 
+def test_tui_defaults_to_current_working_directory(fue: FueEnv) -> None:
+    write_file(fue.root / "cwd_dir" / "a.bin", 32768)
+    write_file(fue.root / "cwd_file.txt", 4096)
+
+    with fue.pty(["--no-cache", "--tui"], cwd=fue.root) as pty:
+        screen = pty.wait_for("Enter open")
+        assert str(fue.root.resolve()) in screen
+        assert "cwd_dir/" in screen
+        assert "cwd_file.txt" in screen
+
+        pty.send(b"q")
+        assert pty.wait_exit() == 0
+
+
 def test_tui_navigates_into_directory_loads_files_and_returns(fue: FueEnv) -> None:
     write_file(fue.root / "bigdir" / "inside_file.dat", 65536)
     write_file(fue.root / "small.txt", 1024)
