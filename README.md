@@ -13,13 +13,13 @@
 
 | Capability | `fue` | `du` | `ncdu` | `gdu` / `dua` |
 | --- | --- | --- | --- | --- |
-| Parallel directory & flat-directory traversal | Yes (`getdents64` + `-j`) | No | No | Yes |
-| Lustre lazy MDT sizes (`AT_STATX_DONT_SYNC`) | **Yes (default)** | No | No | No |
-| Zero-`statx()` inode counting (`--count-only`) | **Yes (`d_type`)** | No | No | No |
-| Shared atomic cross-node cache (`~/.cache/fue`) | **Yes (v2)** | No | Export only | No |
-| Colored interactive TUI + in-place `r`/`R` rescan | **Yes** | No | Yes | Yes |
-| Safe opt-in parallel deletion (`--allow-delete`) | **Yes (3-step, `O_NOFOLLOW`)** | No | Yes | Yes |
-| Static musl binary + built-in self-update | **Yes (`fue update`)** | System | Dynamic | Static |
+| Parallel directory & flat-directory traversal | Yes | No | No | Yes |
+| Lustre lazy MDT sizes | **Yes** | No | No | No |
+| Zero-`statx()` inode counting | **Yes** | No | No | No |
+| Shared atomic cross-node cache | **Yes** | No | Export only | No |
+| Colored interactive TUI + in-place rescan | **Yes** | No | Yes | Yes |
+| Safe opt-in parallel deletion | **Yes** | No | Yes | Yes |
+| Static musl binary + built-in self-update | **Yes** | System | Dynamic | Static |
 
 ## Install
 
