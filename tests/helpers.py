@@ -23,8 +23,8 @@ DEFAULT_FUE_BIN = REPO_ROOT / "fue"
 
 
 def fue_binary() -> str:
-    """Return path to the `fue` executable under test."""
-    return os.environ.get("FUE_BIN", str(DEFAULT_FUE_BIN))
+    """Return absolute path to the `fue` executable under test."""
+    return str(Path(os.environ.get("FUE_BIN", str(DEFAULT_FUE_BIN))).resolve())
 
 
 def run_fue(
@@ -277,12 +277,14 @@ class PtySession:
         rows: int = 24,
         cols: int = 100,
         extra_env: dict[str, str] | None = None,
+        cwd: str | Path | None = None,
     ) -> None:
         self.args = args
         self.tmpdir = tmpdir
         self.rows = rows
         self.cols = cols
         self.extra_env = extra_env
+        self.cwd = cwd
         self.master_fd: int | None = None
         self.proc: subprocess.Popen[bytes] | None = None
         self.screen = TerminalScreen(rows, cols)
@@ -310,6 +312,7 @@ class PtySession:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 env=env,
+                cwd=self.cwd,
                 close_fds=True,
             )
         finally:
