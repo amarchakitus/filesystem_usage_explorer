@@ -117,7 +117,7 @@ fue update [--check] [--version VER] [--force]
 | `--allow-delete`     | Enable mark-and-confirm deletion inside `--tui`.                         |
 | `-h`, `--help`       | Show usage and exit.                                                     |
 
-Exactly one target path is required.
+Exactly one target path is required (optional with `--tui`, which defaults to `.`).
 
 ### Examples
 
@@ -265,7 +265,7 @@ and it neither reads nor writes the cache.
 
 ### Interactive browser
 
-`fue --tui <path>` scans the tree (showing progress), then opens a browser in
+`fue --tui [path]` scans the tree (defaulting to `.`, showing progress), then opens a browser in
 the terminal. Each row shows an entry's allocated and apparent size, its share
 of the current directory, a bar relative to the largest entry, and (for
 directories) how many entries it contains:
