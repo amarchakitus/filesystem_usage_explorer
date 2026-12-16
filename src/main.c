@@ -1975,8 +1975,8 @@ int main(int argc, char *argv[]) {
             printf("  --count-only     Count entries only, from the directory listings: no\n");
             printf("                   per-file metadata request, so far faster on Lustre, but no sizes\n");
             printf("  --top N          Also list the N largest files (by allocated size)\n");
-            printf("  --tui            Browse the results interactively (read-only unless\n");
-            printf("                   --allow-delete is given; keeps the %d largest files)\n",
+            printf("  --tui            Browse the results interactively (defaults to '.', read-only\n");
+            printf("                   unless --allow-delete is given; keeps the %d largest files)\n",
                    DEFAULT_TUI_TOP);
             printf("  --allow-delete   Enable mark-and-confirm deletion inside --tui\n");
             printf("  --version        Show version information\n");
@@ -1995,8 +1995,12 @@ int main(int argc, char *argv[]) {
     }
 
     if (!input_path) {
-        fprintf(stderr, "Error: Missing target path parameter.\n");
-        return 1;
+        if (tui_mode) {
+            input_path = ".";
+        } else {
+            fprintf(stderr, "Error: Missing target path parameter.\n");
+            return 1;
+        }
     }
     if (g_count_only && top_n > 0) {
         fprintf(stderr, "Error: --top needs file sizes, which --count-only does not measure.\n");
