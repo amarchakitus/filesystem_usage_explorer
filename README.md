@@ -1,18 +1,32 @@
 # fue — Filesystem Usage Explorer
 
 [![CI](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/ci.yml)
-[![Release](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/release.yml/badge.svg)](https://github.com/amarchakitus/filesystem_usage_explorer/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/amarchakitus/filesystem_usage_explorer)](https://github.com/amarchakitus/filesystem_usage_explorer/releases/latest)
+[![Platform: Linux x86_64 | aarch64](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-lightgrey.svg)](https://github.com/amarchakitus/filesystem_usage_explorer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
 
-A fast, Lustre-friendly disk usage analyzer for Linux, written in C.
+**A fast, Lustre- and HPC-friendly Linux disk usage analyzer and interactive TUI — written in C.**
 
-`fue` reports the apparent size, allocated blocks, and file-type breakdown of a
-file or directory tree. It is designed to run efficiently on parallel
-filesystems such as [Lustre](https://wiki.lustre.org/) by using the `statx()`
-"lazy size on MDT" feature, which lets it query approximate sizes from the
-metadata server without forcing a synchronous round-trip to every object
-storage target. It works for ordinary, non-privileged users and caches its
-results so repeated queries on the same path return instantly.
+`fue` is a parallel, zero-dependency alternative to `du`, `ncdu`, `gdu`, and `dua`
+built for both local disks and large HPC/network filesystems like
+[Lustre](https://wiki.lustre.org/) and NFS. It reports apparent size, allocated
+blocks, largest files, and inode/file-type counts using Linux's `getdents64()`
+and `statx()` (`AT_STATX_DONT_SYNC` "lazy size on MDT") so ordinary,
+non-privileged users can analyze multi-million-file trees without stalling
+cluster metadata servers. Results are cached atomically in `~/.cache/fue` so
+repeated queries — even across separate HPC login nodes — return instantly.
+
+## Why `fue`?
+
+| Capability | `fue` | `du` | `ncdu` | `gdu` / `dua` |
+| --- | --- | --- | --- | --- |
+| Parallel directory & flat-dir traversal | Yes (`getdents64` + `-j`) | No | No | Yes |
+| Lustre lazy MDT sizes (`AT_STATX_DONT_SYNC`) | **Yes (default)** | No | No | No |
+| Zero-`statx()` inode counting (`--count-only`) | **Yes (`d_type`)** | No | No | No |
+| Persistent cross-node cache (`~/.cache/fue`) | **Yes (atomic v2)** | No | Export only | No |
+| Interactive colored TUI + in-place `r`/`R` rescan | **Yes** | No | Yes | Yes |
+| Safe opt-in parallel deletion (`--allow-delete`) | **Yes (3-step, `O_NOFOLLOW`)** | No | Yes | Yes |
+| Single static musl binary + self-update | **Yes (`fue update`)** | System | Dynamic | Static |
 
 ## Features
 
@@ -22,24 +36,28 @@ results so repeated queries on the same path return instantly.
 - **Non-privileged** — runs as any user; permission-denied errors are counted
   and reported rather than aborting the traversal.
 - **Parallel traversal** — a pool of worker threads (8 by default, `-j` to
-  change) shares a queue of pending directories, keeping several metadata
+  change) reads directories via `getdents64()` (128 KiB buffers) and parallelizes
+  both subdirectory walks and large flat directories, keeping several metadata
   requests in flight at once. On network filesystems, where each `statx()` is a
   server round-trip, this is several times faster than a serial walk.
 - **Iterative traversal** — directories are walked with an explicit heap stack,
   so arbitrarily deep trees won't overflow the call stack. Symlinks are not
   followed; `.` and `..` are skipped.
-- **Result caching** — results (including directory trees for `--depth`/`--tui`
+- **Shared atomic caching** — results (totals, directory trees for `--depth`/`--tui`,
   and largest-files lists for `--top`) are cached per canonical path in
-  `$TMPDIR` (default `/tmp`) and timestamped. A cache hit reports how old the
-  cached result is.
+  `~/.cache/fue` (overridable via `$FUE_CACHE_DIR` / `$XDG_CACHE_HOME`) using
+  lock-free atomic temp-file + `rename()` writes so HPC login nodes share caches
+  safely. A cache hit reports how old the cached result is.
 - **Human-readable or CSV output** — readable report by default, or
   machine-parsable CSV with `--csv`.
 - **Per-directory breakdown** — `--depth N` reports usage for every directory
   up to `N` levels below the target, from a single traversal.
-- **Interactive browser** — `--tui` scans once, then lets you navigate the tree
-  in the terminal, gdu/dua-style. It is read-only by default; pass
-  `--allow-delete` to opt in to a three-step deletion workflow (mark, review in
-  the Marked list, and confirm by typing `yes`).
+- **Interactive colored TUI** — `fue --tui` (defaulting to `.`) scans once, then
+  lets you browse the tree in a dua/gdu-style terminal UI with in-place `r`/`R`
+  subtree rescanning and `NO_COLOR` support. It is read-only by default; pass
+  `--allow-delete` (or press `W` and type `yes`) to opt in to a three-step
+  parallel deletion workflow (mark, review in the Marked list, and confirm by
+  typing `yes`).
 - **Largest files** — `--top N` also lists the `N` largest regular files
   anywhere in the tree, by allocated size (what quotas count), from the same
   single traversal: each worker keeps a small heap, so only files that make the
@@ -69,7 +87,7 @@ curl -fsSL https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explo
 ```
 or
 ```sh
-`wget -qO- https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh
+wget -qO- https://raw.githubusercontent.com/amarchakitus/filesystem_usage_explorer/main/install.sh | sh
 ```
 Or download a binary by hand:
 
@@ -437,9 +455,12 @@ make install-strip prefix=$HOME/.local  # install with symbols stripped
 (written by Jaan Tollander de Balsch) as
 [CSCfi/filesystem_usage_explorer](https://github.com/CSCfi/filesystem_usage_explorer):
 the `statx()`-based, Lustre-aware scanner with lazy sizes, result caching and
-CSV output. This repository is a fork of it that adds parallel traversal, the
-`--depth` breakdown, the interactive browser (`--tui`), the largest-files list
-(`--top`), count-only mode (`--count-only`) and prebuilt static binaries.
+CSV output. This repository is a fork of it that adds parallel `getdents64()`/`statx()`
+traversal, the `--depth` breakdown, the colored interactive TUI (`--tui`) with
+in-place rescanning and safe opt-in parallel deletion (`--allow-delete`), the
+largest-files list (`--top`), count-only mode (`--count-only`), shared atomic
+v2 caching (`~/.cache/fue`), self-update (`fue update`), and prebuilt static
+musl binaries.
 
 Both are released under the MIT License; the original copyright notice is kept
 in [LICENSE.txt](LICENSE.txt).
