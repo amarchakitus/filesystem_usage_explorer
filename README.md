@@ -16,7 +16,7 @@
 | Parallel directory & flat-directory traversal | Yes | No | No | Yes |
 | Lustre lazy MDT sizes | **Yes** | No | No | No |
 | Zero-`statx()` inode counting | **Yes** | No | No | No |
-| Shared atomic cross-node cache | **Yes** | No | Export only | No |
+| Shared atomic cache | **Yes** | No | Export only | No |
 | Colored interactive TUI + in-place rescan | **Yes** | No | Yes | Yes |
 | Safe opt-in parallel deletion | **Yes** | No | Yes | Yes |
 | Static musl binary + built-in self-update | **Yes** | System | Dynamic | Static |
